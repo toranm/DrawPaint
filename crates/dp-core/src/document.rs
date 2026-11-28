@@ -1,5 +1,9 @@
+use std::sync::Arc;
+
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
+
+use crate::{Mask, Rect};
 
 /// Stable identity of a layer within one document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -15,11 +19,41 @@ pub enum BlendMode {
     Screen,
     Overlay,
     Add,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
 }
 
 impl BlendMode {
-    pub const ALL: [BlendMode; 5] =
-        [BlendMode::Normal, BlendMode::Multiply, BlendMode::Screen, BlendMode::Overlay, BlendMode::Add];
+    /// Every mode, in the order menus list them.
+    pub const ALL: [BlendMode; 17] = [
+        BlendMode::Normal,
+        BlendMode::Multiply,
+        BlendMode::Darken,
+        BlendMode::ColorBurn,
+        BlendMode::Screen,
+        BlendMode::Lighten,
+        BlendMode::ColorDodge,
+        BlendMode::Add,
+        BlendMode::Overlay,
+        BlendMode::SoftLight,
+        BlendMode::HardLight,
+        BlendMode::Difference,
+        BlendMode::Exclusion,
+        BlendMode::Hue,
+        BlendMode::Saturation,
+        BlendMode::Color,
+        BlendMode::Luminosity,
+    ];
 }
 
 /// The user-editable properties of a layer.
@@ -30,6 +64,26 @@ pub struct LayerProps {
     /// 0..=1.
     pub opacity: f32,
     pub blend: BlendMode,
+    /// Painting changes colour but never the layer's transparency.
+    #[serde(default)]
+    pub alpha_lock: bool,
+    /// The layer only shows where the nearest unclipped layer below it has
+    /// paint.
+    #[serde(default)]
+    pub clip: bool,
+}
+
+impl LayerProps {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            visible: true,
+            opacity: 1.0,
+            blend: BlendMode::Normal,
+            alpha_lock: false,
+            clip: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -81,6 +135,9 @@ pub struct Document {
     layers: Vec<Layer>,
     active: LayerId,
     next_id: u64,
+    /// The selected area, or `None` when everything is editable. Not saved
+    /// with the document.
+    selection: Option<Arc<Mask>>,
 }
 
 impl Document {
@@ -90,8 +147,15 @@ impl Document {
     /// Creates a document with a single empty layer.
     pub fn new(width: u32, height: u32) -> Result<Self, DocumentError> {
         Self::check_size(width, height)?;
-        let mut doc =
-            Self { width, height, background: [1.0; 3], layers: Vec::new(), active: LayerId(0), next_id: 1 };
+        let mut doc = Self {
+            width,
+            height,
+            background: [1.0; 3],
+            layers: Vec::new(),
+            active: LayerId(0),
+            next_id: 1,
+            selection: None,
+        };
         let layer = doc.new_layer();
         doc.active = layer.id;
         doc.layers.push(layer);
@@ -122,7 +186,7 @@ impl Document {
             return Err(DocumentError::UnknownActiveLayer(active));
         }
         let next_id = ids.last().map_or(1, |id| id.0.saturating_add(1));
-        Ok(Self { width, height, background, layers, active, next_id })
+        Ok(Self { width, height, background, layers, active, next_id, selection: None })
     }
 
     fn check_size(width: u32, height: u32) -> Result<(), DocumentError> {
@@ -176,6 +240,25 @@ impl Document {
         exists
     }
 
+    pub fn bounds(&self) -> Rect {
+        Rect::from_size(self.width, self.height)
+    }
+
+    pub fn selection(&self) -> Option<&Arc<Mask>> {
+        self.selection.as_ref()
+    }
+
+    pub(crate) fn replace_selection(&mut self, selection: Option<Arc<Mask>>) -> Option<Arc<Mask>> {
+        std::mem::replace(&mut self.selection, selection)
+    }
+
+    /// The nearest layer below `id` that is not itself clipped: the layer
+    /// whose paint decides where a clipped layer shows.
+    pub fn clip_base(&self, id: LayerId) -> Option<&Layer> {
+        let index = self.index_of(id)?;
+        self.layers[..index].iter().rev().find(|layer| !layer.props.clip)
+    }
+
     pub fn can_add_layer(&self) -> bool {
         self.layers.len() < Self::MAX_LAYERS
     }
@@ -185,15 +268,7 @@ impl Document {
     pub fn new_layer(&mut self) -> Layer {
         let id = LayerId(self.next_id);
         self.next_id += 1;
-        Layer {
-            id,
-            props: LayerProps {
-                name: format!("Capa {}", id.0),
-                visible: true,
-                opacity: 1.0,
-                blend: BlendMode::Normal,
-            },
-        }
+        Layer { id, props: LayerProps::new(format!("Capa {}", id.0)) }
     }
 
     pub(crate) fn insert(&mut self, index: usize, layer: Layer) {

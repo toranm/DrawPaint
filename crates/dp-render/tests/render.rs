@@ -1,12 +1,13 @@
 //! Renders on a real (or software) GPU and checks the resulting pixels.
 
 use dp_brush::{BrushParams, Dab, StrokeBuilder};
-use dp_core::{BlendMode, Document, Edit, History, LayerId, LayerProps, Rect, Snapshot};
+use dp_core::{BlendMode, Document, Edit, History, LayerId, LayerProps, Mask, Rect, Snapshot};
 use dp_render::{CanvasRenderer, StrokeStyle, CANVAS_FORMAT};
 use glam::vec2;
 
 const SIZE: u32 = 256;
-const BLUE: StrokeStyle = StrokeStyle { color: [0.0, 0.0, 1.0], opacity: 1.0, erase: false };
+const BLUE: StrokeStyle =
+    StrokeStyle { color: [0.0, 0.0, 1.0], opacity: 1.0, erase: false, alpha_lock: false };
 
 /// Returns `None` when the machine has no usable graphics adapter.
 ///
@@ -244,6 +245,8 @@ fn blend_modes_and_layer_properties() {
         assert!(history.perform_props(top_id, props, &mut document));
         pixel(&renderer.flatten(&document), 10, 10)
     };
+    // Bottom is (0.8, 0.4, 0.2) and top (0.5, 0.5, 1.0); expected values
+    // follow the W3C compositing formulas.
     let cases = [
         (BlendMode::Normal, [128, 128, 255, 255]),
         (BlendMode::Multiply, [102, 51, 51, 255]),
@@ -251,7 +254,20 @@ fn blend_modes_and_layer_properties() {
         // Bottom red is light (screen-like), green and blue are dark (multiply-like).
         (BlendMode::Overlay, [204, 102, 102, 255]),
         (BlendMode::Add, [255, 230, 255, 255]),
+        (BlendMode::Darken, [128, 102, 51, 255]),
+        (BlendMode::Lighten, [204, 128, 255, 255]),
+        (BlendMode::ColorDodge, [255, 205, 255, 255]),
+        (BlendMode::ColorBurn, [153, 0, 51, 255]),
+        (BlendMode::HardLight, [204, 103, 255, 255]),
+        (BlendMode::SoftLight, [204, 102, 114, 255]),
+        (BlendMode::Difference, [76, 26, 204, 255]),
+        (BlendMode::Exclusion, [127, 128, 204, 255]),
+        (BlendMode::Hue, [111, 111, 255, 255]),
+        (BlendMode::Saturation, [191, 106, 64, 255]),
+        (BlendMode::Color, [113, 113, 240, 255]),
+        (BlendMode::Luminosity, [219, 117, 66, 255]),
     ];
+    assert_eq!(cases.len(), BlendMode::ALL.len(), "every blend mode is covered");
     for (blend, expected) in cases {
         let actual = composite(blend, 1.0, true);
         assert!(close(actual, expected), "{blend:?}: {actual:?} != {expected:?}");
@@ -270,4 +286,157 @@ fn translucent_layers_composite_over_paper() {
     renderer.pixels().write_rect(layer, full(), &solid([128, 0, 0, 128]));
     let flat = renderer.flatten(&document);
     assert!(close(pixel(&flat, 3, 3), [255, 127, 127, 255]), "{:?}", pixel(&flat, 3, 3));
+}
+
+/// Fills `rect` of a layer with one premultiplied colour.
+fn fill_rect(renderer: &mut CanvasRenderer, layer: LayerId, rect: Rect, color: [u8; 4]) {
+    renderer.pixels().write_rect(layer, rect, &color.repeat((rect.width * rect.height) as usize));
+}
+
+fn add_layer(document: &mut Document, renderer: &mut CanvasRenderer, history: &mut History) -> LayerId {
+    let layer = document.new_layer();
+    let id = layer.id;
+    let index = document.layers().len();
+    assert!(history.perform(Edit::InsertLayer { index, layer, pixels: None }, document, renderer.pixels()));
+    id
+}
+
+#[test]
+fn clipped_layer_shows_only_over_its_base() {
+    let Some((_turn, mut document, mut renderer)) = setup() else { return };
+    let mut history = History::new(usize::MAX);
+    let base = document.active();
+    let top = add_layer(&mut document, &mut renderer, &mut history);
+    // The base has paint only in its left half; the top layer is all red.
+    fill_rect(&mut renderer, base, Rect::new(0, 0, SIZE / 2, SIZE), [0, 0, 255, 255]);
+    renderer.pixels().write_rect(top, full(), &solid([255, 0, 0, 255]));
+
+    let red = [255, 0, 0, 255];
+    let white = [255, 255, 255, 255];
+    let flat = renderer.flatten(&document);
+    assert_eq!((pixel(&flat, 10, 10), pixel(&flat, 200, 10)), (red, red));
+
+    let mut set = |document: &mut Document, id: LayerId, change: &dyn Fn(&mut LayerProps)| {
+        let mut props = document.layer(id).unwrap().props.clone();
+        change(&mut props);
+        assert!(history.perform_props(id, props, document));
+        history.close_props();
+    };
+    set(&mut document, top, &|props| props.clip = true);
+    let flat = renderer.flatten(&document);
+    assert_eq!(pixel(&flat, 10, 10), red);
+    assert_eq!(pixel(&flat, 200, 10), white, "clipped away where the base is empty");
+
+    // The clipped layer fades with its base. Known approximation: it is
+    // blended at the base's opacity over the already faded base, so some of
+    // the base shows through; an exact clipping group would give
+    // (255, 127, 127). To be fixed together with layer folders.
+    set(&mut document, base, &|props| props.opacity = 0.5);
+    let flat = renderer.flatten(&document);
+    assert!(close(pixel(&flat, 10, 10), [191, 64, 128, 255]), "{:?}", pixel(&flat, 10, 10));
+    set(&mut document, base, &|props| props.visible = false);
+    let flat = renderer.flatten(&document);
+    assert_eq!(pixel(&flat, 10, 10), white);
+
+    // A clipped bottom layer has nothing to clip to and shows normally.
+    set(&mut document, base, &|props| {
+        props.visible = true;
+        props.opacity = 1.0;
+        props.clip = true;
+    });
+    let flat = renderer.flatten(&document);
+    assert_eq!(pixel(&flat, 10, 10), red);
+}
+
+#[test]
+fn alpha_lock_recolours_without_changing_transparency() {
+    let Some((_turn, document, mut renderer)) = setup() else { return };
+    let layer = document.active();
+    // Left half opaque red, right half empty.
+    fill_rect(&mut renderer, layer, Rect::new(0, 0, SIZE / 2, SIZE), [255, 0, 0, 255]);
+    let alpha_before: Vec<u8> =
+        renderer.pixels().read_rect(layer, full()).chunks_exact(4).map(|p| p[3]).collect();
+
+    let mut dabs = Vec::new();
+    let params = BrushParams { size: 40.0, pressure_affects_size: false, ..Default::default() };
+    let mut builder = StrokeBuilder::begin(params, vec2(40.0, 128.0), 1.0, &mut dabs);
+    builder.extend(vec2(216.0, 128.0), 1.0, &mut dabs);
+    renderer.begin_stroke();
+    renderer.queue_dabs(&dabs);
+    renderer.commit_stroke(layer, bounds(&dabs), StrokeStyle { alpha_lock: true, ..BLUE });
+
+    let pixels = renderer.pixels().read_rect(layer, full());
+    assert_eq!(pixel(&pixels, 60, 128), [0, 0, 255, 255], "existing paint is recoloured");
+    assert_eq!(pixel(&pixels, 200, 128), [0, 0, 0, 0], "empty pixels stay empty");
+    let alpha_after: Vec<u8> = pixels.chunks_exact(4).map(|p| p[3]).collect();
+    assert_eq!(alpha_before, alpha_after);
+
+    // Erasing is refused outright under alpha lock.
+    renderer.begin_stroke();
+    renderer.queue_dabs(&dabs);
+    renderer.commit_stroke(layer, bounds(&dabs), StrokeStyle { alpha_lock: true, erase: true, ..BLUE });
+    assert_eq!(renderer.pixels().read_rect(layer, full()), pixels);
+}
+
+#[test]
+fn selection_limits_strokes() {
+    let Some((_turn, document, mut renderer)) = setup() else { return };
+    let layer = document.active();
+    let selection = Mask::from_rect(SIZE, SIZE, Rect::new(100, 0, 56, SIZE));
+    renderer.set_selection(Some(&selection));
+
+    let mut dabs = Vec::new();
+    let params = BrushParams { size: 40.0, pressure_affects_size: false, ..Default::default() };
+    let mut builder = StrokeBuilder::begin(params, vec2(40.0, 128.0), 1.0, &mut dabs);
+    builder.extend(vec2(216.0, 128.0), 1.0, &mut dabs);
+    let paint = |renderer: &mut CanvasRenderer| {
+        renderer.begin_stroke();
+        renderer.queue_dabs(&dabs);
+        renderer.commit_stroke(layer, bounds(&dabs), BLUE);
+        renderer.pixels().read_rect(layer, full())
+    };
+
+    let pixels = paint(&mut renderer);
+    assert_eq!(pixel(&pixels, 128, 128), [0, 0, 255, 255]);
+    assert_eq!(pixel(&pixels, 60, 128), [0, 0, 0, 0], "left of the selection");
+    assert_eq!(pixel(&pixels, 200, 128), [0, 0, 0, 0], "right of the selection");
+
+    // Deselecting lifts the limit.
+    renderer.set_selection(None);
+    let pixels = paint(&mut renderer);
+    assert_eq!(pixel(&pixels, 60, 128), [0, 0, 255, 255]);
+}
+
+#[test]
+fn merging_down_matches_the_composite() {
+    let Some((_turn, mut document, mut renderer)) = setup() else { return };
+    let mut history = History::new(usize::MAX);
+    let bottom = document.active();
+    let top = add_layer(&mut document, &mut renderer, &mut history);
+    // Bottom: opaque orange on the left half. Top: translucent blue band.
+    fill_rect(&mut renderer, bottom, Rect::new(0, 0, SIZE / 2, SIZE), [204, 102, 51, 255]);
+    fill_rect(&mut renderer, top, Rect::new(0, 100, SIZE, 56), [64, 64, 128, 128]);
+    let mut props = document.layer(top).unwrap().props.clone();
+    props.blend = BlendMode::Multiply;
+    props.opacity = 0.75;
+    history.perform_props(top, props, &mut document);
+    history.close_props();
+    let expected = renderer.flatten(&document);
+
+    let above = document.layer(top).unwrap().clone();
+    let merged = renderer.merged_pixels(bottom, &above).unwrap();
+    let merge = Edit::Group(vec![
+        Edit::Pixels { layer: bottom, snapshot: Snapshot::new(full(), &merged) },
+        Edit::RemoveLayer { id: top },
+    ]);
+    assert!(history.perform(merge, &mut document, renderer.pixels()));
+    assert_eq!(document.layers().len(), 1);
+    // One layer now shows exactly what the two showed before.
+    let flat = renderer.flatten(&document);
+    let worst = flat.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(worst <= 1, "merged image differs from the composite by {worst}");
+
+    history.undo(&mut document, renderer.pixels());
+    assert_eq!(document.layers().len(), 2);
+    assert_eq!(renderer.flatten(&document), expected);
 }

@@ -5,8 +5,9 @@
 //! execution all go through [`Edit::apply`].
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
-use crate::{Document, Layer, LayerId, LayerProps, Rect};
+use crate::{Document, Layer, LayerId, LayerProps, Mask, Rect};
 
 /// Where layer pixels live. Pixels are RGBA8 with premultiplied alpha, in
 /// tightly packed rows.
@@ -71,6 +72,10 @@ pub enum Edit {
         id: LayerId,
         props: LayerProps,
     },
+    /// Replaces the selection; `None` deselects.
+    SetSelection(Option<Arc<Mask>>),
+    /// Several edits undone and redone as one step, applied in order.
+    Group(Vec<Edit>),
 }
 
 impl Edit {
@@ -117,6 +122,20 @@ impl Edit {
                 let previous = std::mem::replace(current, props);
                 Some(Edit::SetProps { id, props: previous })
             }
+            Edit::SetSelection(selection) => {
+                if selection.as_ref().is_some_and(|mask| mask.size() != (doc.width(), doc.height())) {
+                    return None;
+                }
+                Some(Edit::SetSelection(doc.replace_selection(selection)))
+            }
+            Edit::Group(edits) => {
+                // Parts that no longer apply are skipped; the inverse undoes
+                // whatever did happen, last change first.
+                let mut inverses: Vec<Edit> =
+                    edits.into_iter().filter_map(|edit| edit.apply(doc, store)).collect();
+                inverses.reverse();
+                Some(Edit::Group(inverses))
+            }
         }
     }
 
@@ -125,7 +144,9 @@ impl Edit {
         match self {
             Edit::Pixels { snapshot, .. } => snapshot.bytes(),
             Edit::InsertLayer { pixels, .. } => pixels.as_ref().map_or(0, Snapshot::bytes),
-            _ => 0,
+            Edit::SetSelection(selection) => selection.as_ref().map_or(0, |mask| mask.as_bytes().len()),
+            Edit::Group(edits) => edits.iter().map(Edit::bytes).sum(),
+            Edit::RemoveLayer { .. } | Edit::MoveLayer { .. } | Edit::SetProps { .. } => 0,
         }
     }
 }
@@ -400,6 +421,52 @@ mod tests {
         assert!(history.undo(&mut doc, &mut store));
         assert_eq!(store.layers[&doc.active()][0], 2);
         assert!(!history.undo(&mut doc, &mut store));
+    }
+
+    #[test]
+    fn group_is_one_undo_step() {
+        let (mut doc, mut store, mut history) = setup();
+        let bottom = doc.active();
+        let top = doc.new_layer();
+        let top_id = top.id;
+        history.perform(Edit::InsertLayer { index: 1, layer: top, pixels: None }, &mut doc, &mut store);
+        store.write_rect(top_id, Rect::from_size(W, H), &[9; (W * H * 4) as usize]);
+        let blank = store.layers[&bottom].clone();
+
+        // "Merge down": new pixels for the bottom layer, then the top goes.
+        let merged = Snapshot::new(Rect::from_size(W, H), &[5; (W * H * 4) as usize]);
+        let merge = Edit::Group(vec![
+            Edit::Pixels { layer: bottom, snapshot: merged },
+            Edit::RemoveLayer { id: top_id },
+        ]);
+        assert!(history.perform(merge, &mut doc, &mut store));
+        assert_eq!(doc.layers().len(), 1);
+        assert_eq!(store.layers[&bottom][0], 5);
+
+        history.undo(&mut doc, &mut store);
+        assert_eq!(doc.layers().len(), 2);
+        assert_eq!(store.layers[&bottom], blank);
+        assert_eq!(store.layers[&top_id][0], 9);
+
+        history.redo(&mut doc, &mut store);
+        assert_eq!(doc.layers().len(), 1);
+        assert_eq!(store.layers[&bottom][0], 5);
+    }
+
+    #[test]
+    fn selection_changes_are_undoable() {
+        let (mut doc, mut store, mut history) = setup();
+        let mask = Arc::new(Mask::from_rect(W, H, Rect::new(1, 1, 2, 1)));
+        assert!(history.perform(Edit::SetSelection(Some(mask.clone())), &mut doc, &mut store));
+        assert_eq!(doc.selection(), Some(&mask));
+        history.undo(&mut doc, &mut store);
+        assert_eq!(doc.selection(), None);
+        history.redo(&mut doc, &mut store);
+        assert_eq!(doc.selection(), Some(&mask));
+
+        // A mask for another canvas size is refused.
+        let wrong = Arc::new(Mask::new(W + 1, H));
+        assert!(!history.perform(Edit::SetSelection(Some(wrong)), &mut doc, &mut store));
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use dp_input::{NativePen, PointerSample};
-use dp_ui::{PointerInfo, UiState};
+use dp_ui::{PointerInfo, Tool, UiState};
 use glam::{vec2, Vec2};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -16,7 +16,7 @@ use winit::window::{Window, WindowId};
 
 use crate::gpu::Gpu;
 use crate::pointer::PointerInput;
-use crate::session::Session;
+use crate::session::{Combine, PointerContext, Session};
 
 const WORKSPACE_BACKGROUND: wgpu::Color = wgpu::Color { r: 0.16, g: 0.16, b: 0.17, a: 1.0 };
 const ZOOM_PER_WHEEL_LINE: f32 = 1.15;
@@ -237,6 +237,11 @@ impl State {
 
     fn shortcut(&mut self, key: &Key, repeat: bool) {
         use dp_ui::Action;
+        if *key == Key::Named(NamedKey::Delete) && !repeat {
+            self.session.apply(Action::ClearSelected, self.canvas_rect);
+            self.window.request_redraw();
+            return;
+        }
         let Key::Character(text) = key else { return };
         let text = text.to_lowercase();
         let (ctrl, shift) = (self.modifiers.control_key(), self.modifiers.shift_key());
@@ -250,6 +255,9 @@ impl State {
             (true, false, "e") => Some(Action::Export),
             (true, false, "0") => Some(Action::FitView),
             (true, false, "1") => Some(Action::ActualSize),
+            (true, false, "a") => Some(Action::SelectAll),
+            (true, false, "d") => Some(Action::Deselect),
+            (true, true, "i") => Some(Action::InvertSelection),
             (true, false, "n") => {
                 let document = self.session.document();
                 self.ui.new_canvas = Some([document.width(), document.height()]);
@@ -265,6 +273,10 @@ impl State {
                 "[" => self.ui.brush.size = (self.ui.brush.size / BRUSH_SIZE_STEP).max(1.0),
                 "]" => self.ui.brush.size = (self.ui.brush.size * BRUSH_SIZE_STEP).min(500.0),
                 "b" if !repeat => self.ui.select_preset(0),
+                "g" if !repeat => self.ui.tool = Tool::Fill,
+                "m" if !repeat => self.ui.tool = Tool::SelectRect,
+                "l" if !repeat => self.ui.tool = Tool::SelectLasso,
+                "w" if !repeat => self.ui.tool = Tool::SelectWand,
                 "e" if !repeat => {
                     if let Some(eraser) = presets.iter().position(|p| p.params.erase) {
                         self.ui.select_preset(eraser);
@@ -295,9 +307,18 @@ impl State {
         let samples = std::mem::take(&mut self.samples);
         let panning = matches!(self.drag, Drag::Pan { .. }) || self.space_held;
         for sample in &samples {
-            let may_start = !panning && self.is_over_canvas(sample.pos);
-            let pick_color = self.modifiers.alt_key();
-            self.session.pointer(sample, may_start, pick_color, &mut self.ui);
+            let context = PointerContext {
+                may_start: !panning && self.is_over_canvas(sample.pos),
+                pick_color: self.modifiers.alt_key(),
+                combine: if self.modifiers.shift_key() {
+                    Combine::Add
+                } else if self.modifiers.control_key() {
+                    Combine::Subtract
+                } else {
+                    Combine::Replace
+                },
+            };
+            self.session.pointer(sample, context, &mut self.ui);
         }
         // Reuse the allocation for the next batch.
         self.samples = samples;
@@ -325,11 +346,21 @@ impl State {
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             let frame = self.session.frame(pointer_info, max_side);
             ui_output = Some(dp_ui::show(ui, &mut self.ui, &frame));
-            if show_outline {
+            let painter = ui.ctx().layer_painter(egui::LayerId::background());
+            if let Some(outline) = self.session.selection_preview() {
+                // The selection being dragged out, drawn in screen space.
+                let points: Vec<egui::Pos2> = outline
+                    .iter()
+                    .map(|point| self.session.view.to_screen(*point) / pixels_per_point)
+                    .map(|point| egui::pos2(point.x, point.y))
+                    .collect();
+                painter.add(egui::Shape::closed_line(points.clone(), (2.0, egui::Color32::BLACK)));
+                painter.add(egui::Shape::closed_line(points, (1.0, egui::Color32::WHITE)));
+            }
+            if show_outline && self.ui.tool == Tool::Brush {
                 // Brush outline at the cursor, at its on-canvas size.
                 let radius = self.ui.brush.size * 0.5 * self.session.view.zoom / pixels_per_point;
                 let center = egui::pos2(cursor.x, cursor.y) / pixels_per_point;
-                let painter = ui.ctx().layer_painter(egui::LayerId::background());
                 painter.circle_stroke(center, radius + 1.0, (1.0, egui::Color32::from_black_alpha(160)));
                 painter.circle_stroke(center, radius, (1.0, egui::Color32::from_white_alpha(220)));
             }

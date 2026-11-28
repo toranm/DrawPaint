@@ -2,11 +2,18 @@ use dp_core::{BlendMode, LayerProps};
 use dp_input::DeviceKind;
 use egui::{Button, Slider};
 
-use crate::{Action, Frame, UiState};
+use crate::{Action, Frame, Tool, UiState};
 
 /// Widest brush offered by the size slider, in canvas pixels.
 const MAX_BRUSH_SIZE: f32 = 500.0;
 const SIDE_PANEL_WIDTH: f32 = 230.0;
+
+/// Adds a menu entry that reports `action` when clicked.
+fn menu_item(ui: &mut egui::Ui, actions: &mut Vec<Action>, label: &str, shortcut: &str, action: Action) {
+    if ui.add(Button::new(label).shortcut_text(shortcut)).clicked() {
+        actions.push(action);
+    }
+}
 
 pub(crate) fn menu_bar(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>, actions: &mut Vec<Action>) {
     egui::Panel::top("menu_bar").show(ui, |ui| {
@@ -16,16 +23,11 @@ pub(crate) fn menu_bar(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>
                     let document = frame.document;
                     state.new_canvas = Some([document.width(), document.height()]);
                 }
-                let mut item = |ui: &mut egui::Ui, label: &str, shortcut: &str, action: Action| {
-                    if ui.add(Button::new(label).shortcut_text(shortcut)).clicked() {
-                        actions.push(action);
-                    }
-                };
-                item(ui, "Abrir…", "Ctrl+O", Action::Open);
+                menu_item(ui, actions, "Abrir…", "Ctrl+O", Action::Open);
                 ui.separator();
-                item(ui, "Guardar", "Ctrl+S", Action::Save);
-                item(ui, "Guardar como…", "Ctrl+Mayús+S", Action::SaveAs);
-                item(ui, "Exportar imagen…", "Ctrl+E", Action::Export);
+                menu_item(ui, actions, "Guardar", "Ctrl+S", Action::Save);
+                menu_item(ui, actions, "Guardar como…", "Ctrl+Mayús+S", Action::SaveAs);
+                menu_item(ui, actions, "Exportar imagen…", "Ctrl+E", Action::Export);
             });
             ui.menu_button("Editar", |ui| {
                 let undo = Button::new("Deshacer").shortcut_text("Ctrl+Z");
@@ -36,16 +38,22 @@ pub(crate) fn menu_bar(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>
                 if ui.add_enabled(frame.can_redo, redo).clicked() {
                     actions.push(Action::Redo);
                 }
+                ui.separator();
+                menu_item(ui, actions, "Borrar", "Supr", Action::ClearSelected);
+            });
+            ui.menu_button("Selección", |ui| {
+                menu_item(ui, actions, "Seleccionar todo", "Ctrl+A", Action::SelectAll);
+                let selected = frame.document.selection().is_some();
+                let deselect = Button::new("Deseleccionar").shortcut_text("Ctrl+D");
+                if ui.add_enabled(selected, deselect).clicked() {
+                    actions.push(Action::Deselect);
+                }
+                menu_item(ui, actions, "Invertir", "Ctrl+Mayús+I", Action::InvertSelection);
             });
             ui.menu_button("Ver", |ui| {
-                let mut item = |ui: &mut egui::Ui, label: &str, shortcut: &str, action: Action| {
-                    if ui.add(Button::new(label).shortcut_text(shortcut)).clicked() {
-                        actions.push(action);
-                    }
-                };
-                item(ui, "Ajustar a la ventana", "Ctrl+0", Action::FitView);
-                item(ui, "Tamaño real", "Ctrl+1", Action::ActualSize);
-                item(ui, "Enderezar", "", Action::ResetRotation);
+                menu_item(ui, actions, "Ajustar a la ventana", "Ctrl+0", Action::FitView);
+                menu_item(ui, actions, "Tamaño real", "Ctrl+1", Action::ActualSize);
+                menu_item(ui, actions, "Enderezar", "", Action::ResetRotation);
             });
             ui.separator();
             if ui.add_enabled(frame.can_undo, Button::new("Deshacer")).on_hover_text("Ctrl+Z").clicked() {
@@ -69,16 +77,25 @@ pub(crate) fn menu_bar(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>
     });
 }
 
-pub(crate) fn brush_panel(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>) {
-    egui::Panel::left("brush").resizable(false).default_size(SIDE_PANEL_WIDTH).show(ui, |ui| {
+fn tool_name(tool: Tool) -> (&'static str, &'static str) {
+    match tool {
+        Tool::Brush => ("Pincel", "B"),
+        Tool::Fill => ("Cubo", "G"),
+        Tool::SelectRect => ("Rectángulo", "M"),
+        Tool::SelectLasso => ("Lazo", "L"),
+        Tool::SelectWand => ("Varita", "W"),
+    }
+}
+
+pub(crate) fn tool_panel(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>) {
+    egui::Panel::left("tools").resizable(false).default_size(SIDE_PANEL_WIDTH).show(ui, |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(4.0);
-            ui.heading("Pinceles");
+            ui.heading("Herramienta");
             ui.horizontal_wrapped(|ui| {
-                for (index, preset) in dp_brush::presets().iter().enumerate() {
-                    if ui.selectable_label(state.preset == index, preset.name).clicked() {
-                        state.select_preset(index);
-                    }
+                for tool in Tool::ALL {
+                    let (name, key) = tool_name(tool);
+                    ui.selectable_value(&mut state.tool, tool, name).on_hover_text(key);
                 }
             });
 
@@ -92,26 +109,24 @@ pub(crate) fn brush_panel(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<
             }
 
             ui.separator();
-            ui.heading("Ajustes");
-            let brush = &mut state.brush;
-            ui.add(
-                Slider::new(&mut brush.size, 1.0..=MAX_BRUSH_SIZE)
-                    .logarithmic(true)
-                    .suffix(" px")
-                    .text("Tamaño"),
-            );
-            ui.add(percent_slider(&mut brush.opacity, "Opacidad"));
-            ui.add(percent_slider(&mut brush.flow, "Flujo"));
-            ui.add(percent_slider(&mut brush.hardness, "Dureza"));
-            ui.add(percent_slider(&mut brush.min_size_ratio, "Tamaño mín."));
-            ui.add(percent_slider(&mut brush.stabilizer, "Estabilizador"));
-            ui.add(
-                Slider::new(&mut brush.pressure_gamma, 0.25..=4.0).logarithmic(true).text("Curva de presión"),
-            )
-            .on_hover_text("Menos de 1: responde a un toque ligero. Más de 1: pide más fuerza.");
-            ui.checkbox(&mut brush.pressure_affects_size, "La presión cambia el tamaño");
-            ui.checkbox(&mut brush.pressure_affects_flow, "La presión cambia el flujo");
-            ui.checkbox(&mut brush.erase, "Borrar");
+            match state.tool {
+                Tool::Brush => brush_settings(ui, state),
+                Tool::Fill => {
+                    ui.heading("Cubo");
+                    flood_settings(ui, state);
+                    ui.add(Slider::new(&mut state.flood.grow, 0..=8).suffix(" px").text("Expandir"))
+                        .on_hover_text("Cuánto se extiende el relleno bajo el borde de las líneas.");
+                }
+                Tool::SelectWand => {
+                    ui.heading("Varita");
+                    flood_settings(ui, state);
+                    selection_hint(ui);
+                }
+                Tool::SelectRect | Tool::SelectLasso => {
+                    ui.heading("Selección");
+                    selection_hint(ui);
+                }
+            }
 
             ui.separator();
             ui.collapsing("Puntero", |ui| {
@@ -142,10 +157,46 @@ pub(crate) fn brush_panel(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<
                 ui.label("Botón central o Espacio + arrastrar: mover");
                 ui.label("Alt + clic: tomar color");
                 ui.label("[ y ]: tamaño del pincel");
-                ui.label("B: pincel · E: borrador");
+                ui.label("B: pincel · E: borrador · G: cubo");
+                ui.label("M: rectángulo · L: lazo · W: varita");
             });
         });
     });
+}
+
+fn brush_settings(ui: &mut egui::Ui, state: &mut UiState) {
+    ui.heading("Pinceles");
+    ui.horizontal_wrapped(|ui| {
+        for (index, preset) in dp_brush::presets().iter().enumerate() {
+            if ui.selectable_label(state.preset == index, preset.name).clicked() {
+                state.select_preset(index);
+            }
+        }
+    });
+    let brush = &mut state.brush;
+    ui.add(Slider::new(&mut brush.size, 1.0..=MAX_BRUSH_SIZE).logarithmic(true).suffix(" px").text("Tamaño"));
+    ui.add(percent_slider(&mut brush.opacity, "Opacidad"));
+    ui.add(percent_slider(&mut brush.flow, "Flujo"));
+    ui.add(percent_slider(&mut brush.hardness, "Dureza"));
+    ui.add(percent_slider(&mut brush.min_size_ratio, "Tamaño mín."));
+    ui.add(percent_slider(&mut brush.stabilizer, "Estabilizador"));
+    ui.add(Slider::new(&mut brush.pressure_gamma, 0.25..=4.0).logarithmic(true).text("Curva de presión"))
+        .on_hover_text("Menos de 1: responde a un toque ligero. Más de 1: pide más fuerza.");
+    ui.checkbox(&mut brush.pressure_affects_size, "La presión cambia el tamaño");
+    ui.checkbox(&mut brush.pressure_affects_flow, "La presión cambia el flujo");
+    ui.checkbox(&mut brush.erase, "Borrar");
+}
+
+fn flood_settings(ui: &mut egui::Ui, state: &mut UiState) {
+    ui.add(Slider::new(&mut state.flood.tolerance, 0..=255).text("Tolerancia"))
+        .on_hover_text("Cuánto puede diferir un color del pulsado para contar como la misma zona.");
+    ui.checkbox(&mut state.flood.all_layers, "Mirar todas las capas")
+        .on_hover_text("Desactivado, solo se compara el contenido de la capa activa.");
+}
+
+fn selection_hint(ui: &mut egui::Ui) {
+    ui.weak("Mayús: añadir a la selección");
+    ui.weak("Ctrl: quitar de la selección");
 }
 
 pub(crate) fn layer_panel(ui: &mut egui::Ui, frame: &Frame<'_>, actions: &mut Vec<Action>) {
@@ -157,40 +208,46 @@ pub(crate) fn layer_panel(ui: &mut egui::Ui, frame: &Frame<'_>, actions: &mut Ve
     egui::Panel::right("layers").resizable(false).default_size(SIDE_PANEL_WIDTH).show(ui, |ui| {
         ui.add_space(4.0);
         ui.heading("Capas");
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(document.can_add_layer(), Button::new("Nueva"))
-                .on_hover_text("Nueva capa sobre la activa")
-                .clicked()
-            {
-                actions.push(Action::AddLayer);
+        let mut button = |ui: &mut egui::Ui, enabled: bool, label: &str, hint: &str, action: Action| {
+            if ui.add_enabled(enabled, Button::new(label)).on_hover_text(hint).clicked() {
+                actions.push(action);
             }
-            if ui.add_enabled(count > 1, Button::new("Borrar")).on_hover_text("Borrar capa").clicked() {
-                actions.push(Action::DeleteLayer(active.id));
-            }
-            if ui
-                .add_enabled(active_index + 1 < count, Button::new("Subir"))
-                .on_hover_text("Subir capa")
-                .clicked()
-            {
-                actions.push(Action::MoveLayer { id: active.id, up: true });
-            }
-            if ui.add_enabled(active_index > 0, Button::new("Bajar")).on_hover_text("Bajar capa").clicked() {
-                actions.push(Action::MoveLayer { id: active.id, up: false });
-            }
+        };
+        ui.horizontal_wrapped(|ui| {
+            let can_add = document.can_add_layer();
+            button(ui, can_add, "Nueva", "Nueva capa sobre la activa", Action::AddLayer);
+            button(ui, can_add, "Duplicar", "Copia la capa activa", Action::DuplicateLayer(active.id));
+            button(ui, count > 1, "Borrar", "Borra la capa activa", Action::DeleteLayer(active.id));
+            let merge_hint = "Fusiona la capa activa con la de debajo";
+            button(ui, active_index > 0, "Fusionar", merge_hint, Action::MergeDown(active.id));
+            let up = Action::MoveLayer { id: active.id, up: true };
+            button(ui, active_index + 1 < count, "Subir", "Sube la capa", up);
+            let down = Action::MoveLayer { id: active.id, up: false };
+            button(ui, active_index > 0, "Bajar", "Baja la capa", down);
         });
 
         // Properties of the active layer. Each widget reports whether its
         // change is complete, so a slider drag becomes one undo step.
         let mut props = active.props.clone();
         let mut finished = false;
-        egui::ComboBox::from_label("Fusión").selected_text(blend_name(props.blend)).show_ui(ui, |ui| {
-            for mode in BlendMode::ALL {
-                finished |= ui.selectable_value(&mut props.blend, mode, blend_name(mode)).changed();
-            }
-        });
+        egui::ComboBox::from_label("Fusión").selected_text(blend_name(props.blend)).height(400.0).show_ui(
+            ui,
+            |ui| {
+                for mode in BlendMode::ALL {
+                    finished |= ui.selectable_value(&mut props.blend, mode, blend_name(mode)).changed();
+                }
+            },
+        );
         let opacity = ui.add(percent_slider(&mut props.opacity, "Opacidad"));
         finished |= opacity.drag_stopped() || opacity.lost_focus();
+        finished |= ui
+            .checkbox(&mut props.alpha_lock, "Bloquear alfa")
+            .on_hover_text("Pintar cambia el color, pero no la transparencia de la capa.")
+            .changed();
+        finished |= ui
+            .checkbox(&mut props.clip, "Recortar a la capa inferior")
+            .on_hover_text("La capa solo se ve donde la capa de debajo tiene pintura.")
+            .changed();
         let name = ui.add(egui::TextEdit::singleline(&mut props.name).hint_text("Nombre"));
         finished |= name.lost_focus();
         if props != active.props || finished {
@@ -207,8 +264,12 @@ pub(crate) fn layer_panel(ui: &mut egui::Ui, frame: &Frame<'_>, actions: &mut Ve
                         let props = LayerProps { visible, ..layer.props.clone() };
                         actions.push(Action::SetLayerProps { id: layer.id, props, finished: true });
                     }
+                    // Clipped layers are indented under the layer they follow.
+                    let marker = if layer.props.clip { "↳ " } else { "" };
+                    let lock = if layer.props.alpha_lock { " (α)" } else { "" };
+                    let label = format!("{marker}{}{lock}", layer.props.name);
                     let selected = layer.id == active.id;
-                    if ui.selectable_label(selected, &layer.props.name).clicked() && !selected {
+                    if ui.selectable_label(selected, label).clicked() && !selected {
                         actions.push(Action::SelectLayer(layer.id));
                     }
                 });
@@ -221,9 +282,21 @@ fn blend_name(mode: BlendMode) -> &'static str {
     match mode {
         BlendMode::Normal => "Normal",
         BlendMode::Multiply => "Multiplicar",
+        BlendMode::Darken => "Oscurecer",
+        BlendMode::ColorBurn => "Subexponer color",
         BlendMode::Screen => "Trama",
-        BlendMode::Overlay => "Superponer",
+        BlendMode::Lighten => "Aclarar",
+        BlendMode::ColorDodge => "Sobreexponer color",
         BlendMode::Add => "Sumar",
+        BlendMode::Overlay => "Superponer",
+        BlendMode::SoftLight => "Luz suave",
+        BlendMode::HardLight => "Luz fuerte",
+        BlendMode::Difference => "Diferencia",
+        BlendMode::Exclusion => "Exclusión",
+        BlendMode::Hue => "Tono",
+        BlendMode::Saturation => "Saturación",
+        BlendMode::Color => "Color",
+        BlendMode::Luminosity => "Luminosidad",
     }
 }
 

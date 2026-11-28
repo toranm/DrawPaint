@@ -5,10 +5,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use dp_brush::{Dab, StrokeBuilder};
-use dp_core::{Document, Edit, History, LayerId, PixelStore, Rect, Snapshot, ViewTransform};
+use std::sync::Arc;
+
+use dp_core::{Document, Edit, History, Layer, LayerId, Mask, Rect, Snapshot, ViewTransform};
 use dp_input::{DeviceKind, Phase, PointerSample};
 use dp_render::{CanvasRenderer, StrokeStyle};
-use dp_ui::{Action, Frame, PointerInfo, UiState};
+use dp_ui::{Action, FloodSettings, Frame, PointerInfo, Tool, UiState};
 use glam::{vec2, Vec2};
 
 const DEFAULT_CANVAS_SIDE: u32 = 2048;
@@ -23,6 +25,32 @@ enum Guarded {
     New { width: u32, height: u32 },
     Open,
     Close,
+}
+
+/// How a new selection combines with the existing one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Combine {
+    #[default]
+    Replace,
+    Add,
+    Subtract,
+}
+
+/// What the app knows about a pointer sample beyond the sample itself.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PointerContext {
+    /// Whether a stroke or tool action may begin at this sample: it is on
+    /// the canvas and nothing else claims it.
+    pub may_start: bool,
+    /// Pick the colour under the pointer instead of using the tool.
+    pub pick_color: bool,
+    pub combine: Combine,
+}
+
+/// A selection being dragged out, in canvas coordinates.
+enum SelectionDrag {
+    Rect { start: Vec2, end: Vec2, combine: Combine },
+    Lasso { points: Vec<Vec2>, combine: Combine },
 }
 
 struct Stroke {
@@ -47,6 +75,7 @@ pub struct Session {
     pub view: ViewTransform,
     fit_pending: bool,
     stroke: Option<Stroke>,
+    selection_drag: Option<SelectionDrag>,
     dab_scratch: Vec<Dab>,
     composite_dirty: bool,
 
@@ -77,6 +106,7 @@ impl Session {
             view: ViewTransform::default(),
             fit_pending: true,
             stroke: None,
+            selection_drag: None,
             dab_scratch: Vec::new(),
             composite_dirty: true,
             awaiting_confirmation: None,
@@ -93,8 +123,20 @@ impl Session {
         self.exit_requested
     }
 
+    /// Whether a stroke or a selection drag is in progress.
     pub fn is_painting(&self) -> bool {
-        self.stroke.is_some()
+        self.stroke.is_some() || self.selection_drag.is_some()
+    }
+
+    /// Outline of the selection being dragged out, as a closed polygon in
+    /// canvas coordinates.
+    pub fn selection_preview(&self) -> Option<Vec<Vec2>> {
+        match self.selection_drag.as_ref()? {
+            SelectionDrag::Rect { start, end, .. } => {
+                Some(vec![*start, vec2(end.x, start.y), *end, vec2(start.x, end.y)])
+            }
+            SelectionDrag::Lasso { points, .. } => Some(points.clone()),
+        }
     }
 
     /// Whether a modal dialog is waiting for an answer, so the canvas and
@@ -136,37 +178,64 @@ impl Session {
 
     // --- Painting -------------------------------------------------------
 
-    /// Handles one pointer sample. `may_start` says whether a stroke may
-    /// begin at this sample (it is on the canvas and nothing else claims it).
-    pub fn pointer(&mut self, sample: &PointerSample, may_start: bool, pick_color: bool, ui: &mut UiState) {
+    /// Handles one pointer sample with the active tool.
+    pub fn pointer(&mut self, sample: &PointerSample, context: PointerContext, ui: &mut UiState) {
         let pos = self.view.to_canvas(sample.pos);
         match sample.phase {
-            Phase::Down if may_start && pick_color => self.pick_color(pos, ui),
-            Phase::Down if may_start => self.begin_stroke(pos, sample, ui),
+            Phase::Down if context.may_start && context.pick_color => self.pick_color(pos, ui),
+            Phase::Down if context.may_start => match ui.tool {
+                Tool::Brush => self.begin_stroke(pos, sample, ui),
+                Tool::Fill => self.fill(pos, ui),
+                Tool::SelectWand => self.select_similar(pos, ui.flood, context.combine),
+                Tool::SelectRect => {
+                    let drag = SelectionDrag::Rect { start: pos, end: pos, combine: context.combine };
+                    self.selection_drag = Some(drag);
+                }
+                Tool::SelectLasso => {
+                    let drag = SelectionDrag::Lasso { points: vec![pos], combine: context.combine };
+                    self.selection_drag = Some(drag);
+                }
+            },
             Phase::Move => {
                 if let Some(stroke) = &mut self.stroke {
                     stroke.builder.extend(pos, sample.pressure, &mut self.dab_scratch);
                     self.flush_dabs();
                 }
+                match &mut self.selection_drag {
+                    Some(SelectionDrag::Rect { end, .. }) => *end = pos,
+                    Some(SelectionDrag::Lasso { points, .. }) => points.push(pos),
+                    None => {}
+                }
             }
             // The lift-off sample carries no pressure; the stroke ends where
             // the last contact sample left it.
-            Phase::Up => self.finish_stroke(),
+            Phase::Up => {
+                self.finish_stroke();
+                self.finish_selection_drag();
+            }
             Phase::Down | Phase::Hover => {}
+        }
+    }
+
+    /// The active layer if it can be painted on; otherwise explains why not.
+    fn paintable_layer(&mut self) -> Option<Layer> {
+        let layer = self.document.active_layer();
+        if layer.props.visible {
+            Some(layer.clone())
+        } else {
+            self.error = Some("La capa activa está oculta. Hazla visible para pintar en ella.".to_owned());
+            None
         }
     }
 
     fn begin_stroke(&mut self, pos: Vec2, sample: &PointerSample, ui: &UiState) {
         self.finish_stroke();
-        let layer = self.document.active_layer();
-        if !layer.props.visible {
-            self.error = Some("La capa activa está oculta. Hazla visible para pintar en ella.".to_owned());
-            return;
-        }
+        let Some(layer) = self.paintable_layer() else { return };
         let style = StrokeStyle {
             color: ui.color,
             opacity: ui.brush.opacity,
             erase: ui.brush.erase || sample.device == DeviceKind::Eraser,
+            alpha_lock: layer.props.alpha_lock,
         };
         self.renderer.begin_stroke();
         let builder = StrokeBuilder::begin(ui.brush, pos, sample.pressure, &mut self.dab_scratch);
@@ -211,16 +280,176 @@ impl Session {
         self.composite_dirty = true;
     }
 
-    fn pick_color(&mut self, pos: Vec2, ui: &mut UiState) {
+    /// The canvas pixel under `pos`, if it is on the canvas.
+    fn pixel_at(&self, pos: Vec2) -> Option<(u32, u32)> {
         let bounds = self.renderer.bounds();
-        if pos.x < 0.0 || pos.y < 0.0 || pos.x >= bounds.width as f32 || pos.y >= bounds.height as f32 {
-            return;
-        }
+        let inside =
+            pos.x >= 0.0 && pos.y >= 0.0 && pos.x < bounds.width as f32 && pos.y < bounds.height as f32;
+        inside.then_some((pos.x as u32, pos.y as u32))
+    }
+
+    fn pick_color(&mut self, pos: Vec2, ui: &mut UiState) {
+        let Some((x, y)) = self.pixel_at(pos) else { return };
         self.refresh_composite();
-        let pixel = self.renderer.read_composite(Rect::new(pos.x as u32, pos.y as u32, 1, 1));
+        let pixel = self.renderer.read_composite(Rect::new(x, y, 1, 1));
         if let [r, g, b, _] = pixel[..] {
             ui.color = [r, g, b].map(|c| f32::from(c) / 255.0);
         }
+    }
+
+    /// Changes `rect` of a layer through `change` as one undoable step.
+    /// Returns whether anything changed.
+    fn edit_pixels(&mut self, layer: LayerId, rect: Rect, change: impl FnOnce(&mut [u8])) -> bool {
+        if rect.is_empty() {
+            return false;
+        }
+        let before = self.renderer.pixels().read_rect(layer, rect);
+        let mut after = before.clone();
+        change(&mut after);
+        if after == before {
+            return false;
+        }
+        self.renderer.pixels().write_rect(layer, rect, &after);
+        self.history.record(Edit::Pixels { layer, snapshot: Snapshot::new(rect, &before) });
+        self.modified = true;
+        self.composite_dirty = true;
+        true
+    }
+
+    // --- Fill and selection ----------------------------------------------
+
+    /// The area of similar colour around `seed`, judged on the whole picture
+    /// or on the active layer alone.
+    fn flood(&mut self, seed: (u32, u32), settings: FloodSettings) -> Mask {
+        let bounds = self.renderer.bounds();
+        let reference = if settings.all_layers {
+            self.refresh_composite();
+            self.renderer.read_composite(bounds)
+        } else {
+            self.renderer.pixels().read_rect(self.document.active(), bounds)
+        };
+        Mask::flood(&reference, bounds.width, bounds.height, seed, settings.tolerance)
+    }
+
+    fn fill(&mut self, pos: Vec2, ui: &UiState) {
+        self.finish_stroke();
+        let Some(seed) = self.pixel_at(pos) else { return };
+        let Some(layer) = self.paintable_layer() else { return };
+        let mut area = self.flood(seed, ui.flood);
+        area.grow(ui.flood.grow);
+        if let Some(selection) = self.document.selection() {
+            area.intersect(selection);
+        }
+        let rect = area.bounds();
+        let (color, alpha_lock) = (ui.color, layer.props.alpha_lock);
+        self.edit_pixels(layer.id, rect, |pixels| area.paint(rect, pixels, color, 1.0, alpha_lock));
+    }
+
+    fn select_similar(&mut self, pos: Vec2, settings: FloodSettings, combine: Combine) {
+        self.finish_stroke();
+        let Some(seed) = self.pixel_at(pos) else { return };
+        let area = self.flood(seed, settings);
+        self.combine_selection(area, combine);
+    }
+
+    fn finish_selection_drag(&mut self) {
+        let Some(drag) = self.selection_drag.take() else { return };
+        let bounds = self.renderer.bounds();
+        let (width, height) = (bounds.width, bounds.height);
+        let (area, combine) = match drag {
+            SelectionDrag::Rect { start, end, combine } => {
+                let min = start.min(end).floor().clamp(Vec2::ZERO, self.document.size());
+                let max = start.max(end).ceil().clamp(Vec2::ZERO, self.document.size());
+                let rect =
+                    Rect::new(min.x as u32, min.y as u32, (max.x - min.x) as u32, (max.y - min.y) as u32);
+                // A click without dragging selects nothing.
+                let dragged = (end - start).abs().max_element() >= 1.0;
+                let area =
+                    if dragged { Mask::from_rect(width, height, rect) } else { Mask::new(width, height) };
+                (area, combine)
+            }
+            SelectionDrag::Lasso { points, combine } => (Mask::from_polygon(width, height, &points), combine),
+        };
+        self.combine_selection(area, combine);
+    }
+
+    fn combine_selection(&mut self, area: Mask, combine: Combine) {
+        let current = self.document.selection();
+        let selection = match (combine, current) {
+            (Combine::Replace, _) | (Combine::Add, None) => area,
+            (Combine::Add, Some(current)) => {
+                let mut selection = Mask::clone(current);
+                selection.union(&area);
+                selection
+            }
+            (Combine::Subtract, Some(current)) => {
+                let mut selection = Mask::clone(current);
+                selection.subtract(&area);
+                selection
+            }
+            // With nothing selected there is nothing to take away from.
+            (Combine::Subtract, None) => return,
+        };
+        self.set_selection((!selection.is_empty()).then_some(selection));
+    }
+
+    /// Replaces the selection as an undoable step. `None` deselects.
+    fn set_selection(&mut self, selection: Option<Mask>) {
+        if selection.is_none() && self.document.selection().is_none() {
+            return;
+        }
+        let edit = Edit::SetSelection(selection.map(Arc::new));
+        self.history.perform(edit, &mut self.document, self.renderer.pixels());
+        self.sync_selection();
+    }
+
+    /// Brings the renderer's copy of the selection up to date.
+    fn sync_selection(&mut self) {
+        self.renderer.set_selection(self.document.selection().map(|mask| mask.as_ref()));
+        self.composite_dirty = true;
+    }
+
+    /// Erases the selected part of the active layer, or all of it when
+    /// nothing is selected.
+    fn clear_selected(&mut self) {
+        let Some(layer) = self.paintable_layer() else { return };
+        if layer.props.alpha_lock {
+            // Erasing would change the transparency the lock protects.
+            return;
+        }
+        let bounds = self.renderer.bounds();
+        let area = match self.document.selection() {
+            Some(selection) => Arc::clone(selection),
+            None => Arc::new(Mask::full(bounds.width, bounds.height)),
+        };
+        let rect = area.bounds();
+        self.edit_pixels(layer.id, rect, |pixels| area.erase(rect, pixels));
+    }
+
+    fn duplicate_layer(&mut self, id: LayerId) -> bool {
+        let Some(index) = self.document.index_of(id) else { return false };
+        if !self.document.can_add_layer() {
+            return false;
+        }
+        let bounds = self.renderer.bounds();
+        let pixels = self.renderer.pixels().read_rect(id, bounds);
+        let mut copy = self.document.new_layer();
+        let original = &self.document.layers()[index].props;
+        copy.props = dp_core::LayerProps { name: format!("{} copia", original.name), ..original.clone() };
+        let edit =
+            Edit::InsertLayer { index: index + 1, layer: copy, pixels: Some(Snapshot::new(bounds, &pixels)) };
+        self.history.perform(edit, &mut self.document, self.renderer.pixels())
+    }
+
+    /// Merges a layer into the one below it, as a single undo step.
+    fn merge_down(&mut self, id: LayerId) -> bool {
+        let Some(index) = self.document.index_of(id).filter(|&index| index > 0) else { return false };
+        let below = self.document.layers()[index - 1].id;
+        let above = self.document.layers()[index].clone();
+        let Some(merged) = self.renderer.merged_pixels(below, &above) else { return false };
+        let snapshot = Snapshot::new(self.renderer.bounds(), &merged);
+        let edit = Edit::Group(vec![Edit::Pixels { layer: below, snapshot }, Edit::RemoveLayer { id }]);
+        self.history.perform(edit, &mut self.document, self.renderer.pixels())
     }
 
     // --- Actions --------------------------------------------------------
@@ -262,7 +491,6 @@ impl Session {
             self.finish_stroke();
         }
         let center = vec2(canvas_rect.center().x, canvas_rect.center().y);
-        let pixels: &mut dyn PixelStore = self.renderer.pixels();
         let changed = match action {
             Action::FitView => {
                 self.fit(canvas_rect);
@@ -276,17 +504,51 @@ impl Session {
                 self.view.rotate_about(center, -self.view.rotation);
                 false
             }
-            Action::Undo => self.history.undo(&mut self.document, pixels),
-            Action::Redo => self.history.redo(&mut self.document, pixels),
+            Action::Undo => {
+                let undone = self.history.undo(&mut self.document, self.renderer.pixels());
+                self.sync_selection();
+                undone
+            }
+            Action::Redo => {
+                let redone = self.history.redo(&mut self.document, self.renderer.pixels());
+                self.sync_selection();
+                redone
+            }
+            Action::DuplicateLayer(id) => self.duplicate_layer(id),
+            Action::MergeDown(id) => self.merge_down(id),
+            Action::SelectAll => {
+                let bounds = self.renderer.bounds();
+                self.set_selection(Some(Mask::full(bounds.width, bounds.height)));
+                false
+            }
+            Action::Deselect => {
+                self.set_selection(None);
+                false
+            }
+            Action::InvertSelection => {
+                // With nothing selected everything is editable; its inverse
+                // would be an empty selection, which is the same as none.
+                if let Some(selection) = self.document.selection() {
+                    let mut inverted = Mask::clone(selection);
+                    inverted.invert();
+                    self.set_selection((!inverted.is_empty()).then_some(inverted));
+                }
+                false
+            }
+            Action::ClearSelected => {
+                // Marks the document modified itself when pixels change.
+                self.clear_selected();
+                false
+            }
             Action::AddLayer => {
                 // Directly above the active layer.
                 let index = self.document.index_of(self.document.active()).map_or(0, |i| i + 1);
                 let layer = self.document.new_layer();
                 let edit = Edit::InsertLayer { index, layer, pixels: None };
-                self.history.perform(edit, &mut self.document, pixels)
+                self.history.perform(edit, &mut self.document, self.renderer.pixels())
             }
             Action::DeleteLayer(id) => {
-                self.history.perform(Edit::RemoveLayer { id }, &mut self.document, pixels)
+                self.history.perform(Edit::RemoveLayer { id }, &mut self.document, self.renderer.pixels())
             }
             Action::MoveLayer { id, up } => {
                 let target = self.document.index_of(id).and_then(|index| {
@@ -297,7 +559,11 @@ impl Session {
                     }
                 });
                 target.is_some_and(|to| {
-                    self.history.perform(Edit::MoveLayer { id, to }, &mut self.document, pixels)
+                    self.history.perform(
+                        Edit::MoveLayer { id, to },
+                        &mut self.document,
+                        self.renderer.pixels(),
+                    )
                 })
             }
             Action::SelectLayer(id) => {
@@ -391,6 +657,7 @@ impl Session {
         self.path = path;
         self.modified = false;
         self.stroke = None;
+        self.selection_drag = None;
         self.fit_pending = true;
         self.composite_dirty = true;
     }
@@ -598,9 +865,9 @@ mod tests {
 
     /// Draws a horizontal line at `y` with the current brush.
     fn draw_line(session: &mut Session, ui: &mut UiState, y: f32) {
-        session.pointer(&sample(Phase::Down, 10.0, y), true, false, ui);
-        session.pointer(&sample(Phase::Move, 50.0, y), true, false, ui);
-        session.pointer(&sample(Phase::Up, 50.0, y), true, false, ui);
+        session.pointer(&sample(Phase::Down, 10.0, y), PAINT, ui);
+        session.pointer(&sample(Phase::Move, 50.0, y), PAINT, ui);
+        session.pointer(&sample(Phase::Up, 50.0, y), PAINT, ui);
     }
 
     fn flat(session: &mut Session) -> Vec<u8> {
@@ -620,6 +887,10 @@ mod tests {
         };
         ui.color = color;
     }
+
+    const PAINT: PointerContext =
+        PointerContext { may_start: true, pick_color: false, combine: Combine::Replace };
+    const PICK: PointerContext = PointerContext { pick_color: true, ..PAINT };
 
     const WHITE: [u8; 4] = [255, 255, 255, 255];
     const RED: [u8; 4] = [255, 0, 0, 255];
@@ -676,17 +947,17 @@ mod tests {
 
         // Alt + click picks the colour under the pointer without painting.
         ui.color = [0.0, 1.0, 0.0];
-        session.pointer(&sample(Phase::Down, 30.0, 20.0), true, true, &mut ui);
-        session.pointer(&sample(Phase::Up, 30.0, 20.0), true, true, &mut ui);
+        session.pointer(&sample(Phase::Down, 30.0, 20.0), PICK, &mut ui);
+        session.pointer(&sample(Phase::Up, 30.0, 20.0), PICK, &mut ui);
         assert_eq!(ui.color, [1.0, 0.0, 0.0]);
         assert_eq!(pixel(&flat(&mut session), 30, 20), RED);
 
         // The eraser end of the pen erases whatever the brush settings say.
         let mut down = sample(Phase::Down, 10.0, 20.0);
         down.device = DeviceKind::Eraser;
-        session.pointer(&down, true, false, &mut ui);
-        session.pointer(&sample(Phase::Move, 50.0, 20.0), true, false, &mut ui);
-        session.pointer(&sample(Phase::Up, 50.0, 20.0), true, false, &mut ui);
+        session.pointer(&down, PAINT, &mut ui);
+        session.pointer(&sample(Phase::Move, 50.0, 20.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Up, 50.0, 20.0), PAINT, &mut ui);
         assert_eq!(pixel(&flat(&mut session), 30, 20), WHITE);
     }
 
@@ -778,5 +1049,236 @@ mod tests {
         // With nothing to lose, closing is immediate.
         session.request_close();
         assert!(session.exit_requested());
+    }
+
+    /// Presses at `from`, drags to `to` and releases, with the active tool.
+    fn drag(session: &mut Session, ui: &mut UiState, from: (f32, f32), to: (f32, f32), combine: Combine) {
+        let context = PointerContext { combine, ..PAINT };
+        session.pointer(&sample(Phase::Down, from.0, from.1), context, ui);
+        session.pointer(&sample(Phase::Move, to.0, to.1), context, ui);
+        session.pointer(&sample(Phase::Up, to.0, to.1), context, ui);
+    }
+
+    fn click(session: &mut Session, ui: &mut UiState, x: f32, y: f32) {
+        session.pointer(&sample(Phase::Down, x, y), PAINT, ui);
+        session.pointer(&sample(Phase::Up, x, y), PAINT, ui);
+    }
+
+    fn selection_bounds(session: &Session) -> Option<Rect> {
+        session.document.selection().map(|mask| mask.bounds())
+    }
+
+    fn set_props(session: &mut Session, change: impl FnOnce(&mut dp_core::LayerProps)) {
+        let id = session.document.active();
+        let mut props = session.document.active_layer().props.clone();
+        change(&mut props);
+        session.apply(Action::SetLayerProps { id, props, finished: true }, CANVAS_AREA);
+    }
+
+    /// A red line across the whole canvas at y = 24, splitting it in two.
+    fn divided_canvas(session: &mut Session, ui: &mut UiState) {
+        hard_brush(ui, [1.0, 0.0, 0.0]);
+        ui.tool = Tool::Brush;
+        drag(session, ui, (-10.0, 24.0), (80.0, 24.0), Combine::Replace);
+    }
+
+    #[test]
+    fn bucket_fill_stops_at_lines() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        divided_canvas(&mut session, &mut ui);
+
+        ui.tool = Tool::Fill;
+        ui.color = [0.0, 0.0, 1.0];
+        ui.flood = FloodSettings { tolerance: 16, all_layers: true, grow: 0 };
+        click(&mut session, &mut ui, 30.0, 5.0);
+        let image = flat(&mut session);
+        assert_eq!(pixel(&image, 30, 5), BLUE);
+        assert_eq!(pixel(&image, 2, 15), BLUE, "the whole upper area is filled");
+        assert_eq!(pixel(&image, 30, 24), RED, "the line is untouched");
+        assert_eq!(pixel(&image, 30, 40), WHITE, "the fill does not cross the line");
+
+        // Filling is one undo step.
+        session.apply(Action::Undo, CANVAS_AREA);
+        let image = flat(&mut session);
+        assert_eq!(pixel(&image, 30, 5), WHITE);
+        assert_eq!(pixel(&image, 30, 24), RED);
+
+        // Looking only at the active layer, an empty layer above the line
+        // art is one single area: the fill ignores the line below.
+        session.apply(Action::AddLayer, CANVAS_AREA);
+        ui.flood.all_layers = false;
+        click(&mut session, &mut ui, 30.0, 5.0);
+        assert_eq!(pixel(&flat(&mut session), 30, 40), BLUE);
+    }
+
+    #[test]
+    fn fill_and_brush_respect_the_selection() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState { tool: Tool::SelectRect, ..Default::default() };
+        drag(&mut session, &mut ui, (10.0, 10.0), (30.0, 30.0), Combine::Replace);
+        assert_eq!(selection_bounds(&session), Some(Rect::new(10, 10, 20, 20)));
+
+        // The whole canvas is one colour, but only the selection is filled.
+        ui.tool = Tool::Fill;
+        ui.color = [0.0, 0.0, 1.0];
+        ui.flood.grow = 0;
+        click(&mut session, &mut ui, 50.0, 40.0);
+        let image = flat(&mut session);
+        assert_eq!(pixel(&image, 20, 20), BLUE);
+        assert_eq!(pixel(&image, 9, 20), WHITE);
+        assert_eq!(pixel(&image, 50, 40), WHITE);
+
+        // A brush stroke across the canvas only lands inside the selection.
+        ui.tool = Tool::Brush;
+        hard_brush(&mut ui, [1.0, 0.0, 0.0]);
+        drag(&mut session, &mut ui, (0.0, 20.0), (60.0, 20.0), Combine::Replace);
+        let image = flat(&mut session);
+        assert_eq!(pixel(&image, 20, 20), RED);
+        assert_eq!(pixel(&image, 5, 20), WHITE);
+        assert_eq!(pixel(&image, 45, 20), WHITE);
+
+        // Delete erases only the selected part of the layer.
+        session.apply(Action::Deselect, CANVAS_AREA);
+        drag(&mut session, &mut ui, (0.0, 40.0), (60.0, 40.0), Combine::Replace);
+        ui.tool = Tool::SelectRect;
+        drag(&mut session, &mut ui, (0.0, 0.0), (20.0, 48.0), Combine::Replace);
+        session.apply(Action::ClearSelected, CANVAS_AREA);
+        let image = flat(&mut session);
+        assert_eq!(pixel(&image, 10, 40), WHITE, "erased inside the selection");
+        assert_eq!(pixel(&image, 40, 40), RED, "kept outside it");
+    }
+
+    #[test]
+    fn selection_tools_combine_and_undo() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState { tool: Tool::SelectRect, ..Default::default() };
+
+        drag(&mut session, &mut ui, (10.0, 10.0), (20.0, 20.0), Combine::Replace);
+        // Shift adds, Ctrl subtracts.
+        drag(&mut session, &mut ui, (30.0, 10.0), (40.0, 20.0), Combine::Add);
+        assert_eq!(selection_bounds(&session), Some(Rect::new(10, 10, 30, 10)));
+        drag(&mut session, &mut ui, (0.0, 0.0), (25.0, 48.0), Combine::Subtract);
+        assert_eq!(selection_bounds(&session), Some(Rect::new(30, 10, 10, 10)));
+        // Selecting is not a change to the picture.
+        assert!(!session.modified);
+
+        // Each change is an undo step, and the outline follows.
+        session.apply(Action::Undo, CANVAS_AREA);
+        assert_eq!(selection_bounds(&session), Some(Rect::new(10, 10, 30, 10)));
+        session.apply(Action::Redo, CANVAS_AREA);
+        assert_eq!(selection_bounds(&session), Some(Rect::new(30, 10, 10, 10)));
+
+        // Dragging backwards and past the canvas edge still gives a rectangle.
+        drag(&mut session, &mut ui, (70.0, 60.0), (50.0, 40.0), Combine::Replace);
+        assert_eq!(selection_bounds(&session), Some(Rect::new(50, 40, 14, 8)));
+
+        session.apply(Action::InvertSelection, CANVAS_AREA);
+        let selection = session.document.selection().unwrap();
+        assert_eq!((selection.get(0, 0), selection.get(60, 45)), (255, 0));
+
+        // A click without dragging deselects; so does the menu.
+        click(&mut session, &mut ui, 5.0, 5.0);
+        assert_eq!(selection_bounds(&session), None);
+        session.apply(Action::SelectAll, CANVAS_AREA);
+        assert_eq!(selection_bounds(&session), Some(Rect::from_size(64, 48)));
+        session.apply(Action::Deselect, CANVAS_AREA);
+        assert_eq!(selection_bounds(&session), None);
+        // Nothing selected: subtracting and inverting have nothing to act on.
+        drag(&mut session, &mut ui, (0.0, 0.0), (9.0, 9.0), Combine::Subtract);
+        session.apply(Action::InvertSelection, CANVAS_AREA);
+        assert_eq!(selection_bounds(&session), None);
+
+        // The lasso selects the inside of the dragged outline.
+        ui.tool = Tool::SelectLasso;
+        let context = PAINT;
+        session.pointer(&sample(Phase::Down, 10.0, 10.0), context, &mut ui);
+        session.pointer(&sample(Phase::Move, 40.0, 10.0), context, &mut ui);
+        assert_eq!(session.selection_preview().map(|outline| outline.len()), Some(2));
+        session.pointer(&sample(Phase::Move, 10.0, 40.0), context, &mut ui);
+        session.pointer(&sample(Phase::Up, 10.0, 40.0), context, &mut ui);
+        assert!(session.selection_preview().is_none());
+        let selection = session.document.selection().unwrap();
+        assert_eq!((selection.get(15, 15), selection.get(35, 35)), (255, 0));
+    }
+
+    #[test]
+    fn magic_wand_selects_an_area() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        divided_canvas(&mut session, &mut ui);
+
+        ui.tool = Tool::SelectWand;
+        ui.flood = FloodSettings { tolerance: 16, all_layers: true, grow: 0 };
+        click(&mut session, &mut ui, 30.0, 40.0);
+        let selection = session.document.selection().unwrap();
+        assert_eq!(selection.get(30, 40), 255);
+        assert_eq!(selection.get(30, 24), 0, "the line is not part of the area");
+        assert_eq!(selection.get(30, 5), 0, "nor is the other side");
+        // Clicking the line itself selects just the line.
+        click(&mut session, &mut ui, 30.0, 24.0);
+        let selection = session.document.selection().unwrap();
+        assert_eq!((selection.get(30, 24), selection.get(30, 40)), (255, 0));
+    }
+
+    #[test]
+    fn alpha_lock_keeps_paint_inside_existing_paint() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        divided_canvas(&mut session, &mut ui);
+        set_props(&mut session, |props| props.alpha_lock = true);
+
+        // A vertical blue stroke crossing the red line.
+        hard_brush(&mut ui, [0.0, 0.0, 1.0]);
+        drag(&mut session, &mut ui, (30.0, 0.0), (30.0, 47.0), Combine::Replace);
+        let image = flat(&mut session);
+        assert_eq!(pixel(&image, 30, 24), BLUE, "the line is recoloured");
+        assert_eq!(pixel(&image, 30, 8), WHITE, "nothing is painted where the layer was empty");
+
+        // Fill and delete obey the lock too.
+        ui.tool = Tool::Fill;
+        ui.flood = FloodSettings { tolerance: 16, all_layers: true, grow: 0 };
+        click(&mut session, &mut ui, 5.0, 5.0);
+        session.apply(Action::ClearSelected, CANVAS_AREA);
+        let image = flat(&mut session);
+        assert_eq!(pixel(&image, 5, 5), WHITE);
+        assert_eq!(pixel(&image, 5, 24), RED);
+    }
+
+    #[test]
+    fn duplicate_and_merge_layers() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        divided_canvas(&mut session, &mut ui);
+        let bottom = session.document.active();
+
+        session.apply(Action::DuplicateLayer(bottom), CANVAS_AREA);
+        assert_eq!(session.document.layers().len(), 2);
+        let copy = session.document.active_layer().clone();
+        assert_ne!(copy.id, bottom);
+        assert_eq!(copy.props.name, "Capa 1 copia");
+        // The copy holds the same pixels: hiding the original changes nothing.
+        let bounds = session.renderer.bounds();
+        let original = session.renderer.pixels().read_rect(bottom, bounds);
+        assert_eq!(session.renderer.pixels().read_rect(copy.id, bounds), original);
+
+        // Paint on the copy, then merge it down.
+        hard_brush(&mut ui, [0.0, 0.0, 1.0]);
+        drag(&mut session, &mut ui, (30.0, 0.0), (30.0, 47.0), Combine::Replace);
+        let before_merge = flat(&mut session);
+        session.apply(Action::MergeDown(copy.id), CANVAS_AREA);
+        assert_eq!(session.document.layers().len(), 1);
+        assert_eq!(session.document.active(), bottom);
+        assert_eq!(flat(&mut session), before_merge);
+
+        // One undo brings both layers back.
+        session.apply(Action::Undo, CANVAS_AREA);
+        assert_eq!(session.document.layers().len(), 2);
+        assert_eq!(flat(&mut session), before_merge);
+        assert_eq!(session.renderer.pixels().read_rect(bottom, bounds), original);
+
+        // The bottom layer has nothing below to merge into.
+        session.apply(Action::MergeDown(bottom), CANVAS_AREA);
+        assert_eq!(session.document.layers().len(), 2);
     }
 }

@@ -6,7 +6,8 @@ use glam::{Affine2, Mat4, Vec2, Vec3};
 struct ViewUniform {
     transform: [[f32; 4]; 4],
     canvas_size: [f32; 2],
-    _padding: [f32; 2],
+    has_selection: u32,
+    _padding: u32,
 }
 
 /// Bind groups for one source texture.
@@ -24,6 +25,7 @@ pub(crate) struct CanvasPresenter {
     sources: Vec<Source>,
     canvas_size: (u32, u32),
     use_nearest: bool,
+    show_selection: bool,
 }
 
 impl CanvasPresenter {
@@ -37,6 +39,7 @@ impl CanvasPresenter {
         target_format: wgpu::TextureFormat,
         canvas_size: (u32, u32),
         sources: &[&wgpu::TextureView],
+        selection: &wgpu::TextureView,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/present.wgsl"));
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
@@ -84,6 +87,10 @@ impl CanvasPresenter {
                     wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(view) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(selection),
+                    },
                 ],
             })
         };
@@ -94,7 +101,7 @@ impl CanvasPresenter {
                 nearest: bind_group(view, wgpu::FilterMode::Nearest),
             })
             .collect();
-        Self { pipeline, uniform, sources, canvas_size, use_nearest: false }
+        Self { pipeline, uniform, sources, canvas_size, use_nearest: false, show_selection: false }
     }
 
     /// Updates the view. `canvas_to_screen` maps canvas pixels to physical
@@ -113,11 +120,18 @@ impl CanvasPresenter {
         let uniform = ViewUniform {
             transform: (screen_to_clip * canvas_to_screen).to_cols_array_2d(),
             canvas_size: [self.canvas_size.0 as f32, self.canvas_size.1 as f32],
-            _padding: [0.0; 2],
+            has_selection: self.show_selection.into(),
+            _padding: 0,
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         let zoom = m.x_axis.length();
         self.use_nearest = zoom >= Self::NEAREST_FROM_ZOOM;
+    }
+
+    /// Whether the selection outline is drawn; takes effect at the next
+    /// [`CanvasPresenter::set_view`].
+    pub fn show_selection(&mut self, show: bool) {
+        self.show_selection = show;
     }
 
     /// Draws the canvas from the source at index `source`.

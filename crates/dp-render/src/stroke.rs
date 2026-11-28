@@ -17,6 +17,8 @@ pub struct StrokeStyle {
     /// Ceiling for the opacity of the whole stroke.
     pub opacity: f32,
     pub erase: bool,
+    /// Recolour existing paint without changing the layer's transparency.
+    pub alpha_lock: bool,
 }
 
 #[repr(C)]
@@ -34,7 +36,9 @@ struct StyleUniform {
     color: [f32; 3],
     opacity: f32,
     erase: u32,
-    _padding: [u32; 3],
+    alpha_lock: u32,
+    masked: u32,
+    _padding: u32,
 }
 
 /// The stroke in progress.
@@ -166,12 +170,19 @@ impl StrokeLayer {
     }
 
     /// The layer with the stroke applied, valid after [`StrokeLayer::render`].
+    /// Between strokes it doubles as scratch space for other full-canvas
+    /// renders.
     pub fn preview(&self) -> &wgpu::TextureView {
         &self.preview
     }
 
+    pub fn preview_texture(&self) -> &wgpu::Texture {
+        &self.preview_texture
+    }
+
     /// Draws queued dabs into the coverage buffer, then rebuilds the preview
-    /// of `layer` with the stroke applied.
+    /// of `layer` with the stroke applied. `selection`, when given, limits
+    /// where the stroke lands.
     pub fn render(
         &mut self,
         device: &wgpu::Device,
@@ -179,6 +190,7 @@ impl StrokeLayer {
         encoder: &mut wgpu::CommandEncoder,
         layer: &wgpu::TextureView,
         style: StrokeStyle,
+        selection: Option<&wgpu::TextureView>,
     ) {
         if self.pending.len() > self.capacity {
             self.capacity = self.pending.len().next_power_of_two();
@@ -205,7 +217,9 @@ impl StrokeLayer {
             color: style.color,
             opacity: style.opacity.clamp(0.0, 1.0),
             erase: style.erase.into(),
-            _padding: [0; 3],
+            alpha_lock: style.alpha_lock.into(),
+            masked: selection.is_some().into(),
+            _padding: 0,
         };
         queue.write_buffer(&self.style, 0, bytemuck::bytes_of(&uniform));
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -218,6 +232,11 @@ impl StrokeLayer {
                     resource: wgpu::BindingResource::TextureView(&self.coverage),
                 },
                 wgpu::BindGroupEntry { binding: 2, resource: self.style.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    // Without a selection the slot still needs a texture.
+                    resource: wgpu::BindingResource::TextureView(selection.unwrap_or(&self.coverage)),
+                },
             ],
         });
         let mut pass = color_pass(encoder, "stroke merge", &self.preview, wgpu::LoadOp::Load);

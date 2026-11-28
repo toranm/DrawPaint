@@ -1,12 +1,14 @@
 use dp_brush::Dab;
-use dp_core::{Document, LayerId, PixelStore, Rect};
+use dp_core::{Document, Layer, LayerId, Mask, PixelStore, Rect};
 use glam::{Affine2, Vec2};
 
-use crate::compositor::{CompositeLayer, LayerCompositor};
+use crate::compositor::{ClipMask, CompositeLayer, LayerCompositor};
 use crate::pixels::LayerPixels;
 use crate::present::CanvasPresenter;
 use crate::stroke::{StrokeLayer, StrokeStyle};
-use crate::util::read_rgba8;
+use crate::util::{create_texture, extent, read_rgba8, texture_origin};
+
+const SELECTION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
 /// Everything on the GPU that belongs to one document: its layers, the
 /// stroke in progress, the flattened image and its on-screen presentation.
@@ -21,6 +23,9 @@ pub struct CanvasRenderer {
     stroke: StrokeLayer,
     compositor: LayerCompositor,
     presenter: CanvasPresenter,
+    selection_texture: wgpu::Texture,
+    selection: wgpu::TextureView,
+    has_selection: bool,
 }
 
 impl CanvasRenderer {
@@ -41,9 +46,16 @@ impl CanvasRenderer {
         for layer in document.layers() {
             pixels.create_layer(layer.id);
         }
+        let (selection_texture, selection) = create_texture(
+            device,
+            "selection",
+            size,
+            SELECTION_FORMAT,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
         let compositor = LayerCompositor::new(device, size);
-        let presenter = CanvasPresenter::new(device, target_format, size, &compositor.views());
-        Self {
+        let presenter = CanvasPresenter::new(device, target_format, size, &compositor.views(), &selection);
+        let mut renderer = Self {
             device: device.clone(),
             queue: queue.clone(),
             size,
@@ -51,7 +63,12 @@ impl CanvasRenderer {
             stroke: StrokeLayer::new(device, queue, size),
             compositor,
             presenter,
-        }
+            selection_texture,
+            selection,
+            has_selection: false,
+        };
+        renderer.set_selection(document.selection().map(|mask| mask.as_ref()));
+        renderer
     }
 
     pub fn bounds(&self) -> Rect {
@@ -61,6 +78,26 @@ impl CanvasRenderer {
     /// The layer pixels, for undo/redo and file loading.
     pub fn pixels(&mut self) -> &mut dyn PixelStore {
         &mut self.pixels
+    }
+
+    /// Mirrors the document's selection on the GPU, where it limits strokes
+    /// and is outlined on screen. Call whenever the selection changes.
+    pub fn set_selection(&mut self, selection: Option<&Mask>) {
+        self.has_selection = false;
+        if let Some(mask) = selection.filter(|mask| mask.size() == self.size) {
+            self.queue.write_texture(
+                texture_origin(&self.selection_texture, self.bounds()),
+                mask.as_bytes(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.size.0),
+                    rows_per_image: None,
+                },
+                extent(self.size.0, self.size.1),
+            );
+            self.has_selection = true;
+        }
+        self.presenter.show_selection(self.has_selection);
     }
 
     /// Starts a new stroke with an empty coverage buffer.
@@ -79,8 +116,9 @@ impl CanvasRenderer {
     pub fn commit_stroke(&mut self, layer: LayerId, rect: Rect, style: StrokeStyle) -> Vec<u8> {
         let before = self.pixels.read_rect(layer, rect);
         if let Some(target) = self.pixels.get(layer) {
+            let selection = self.has_selection.then_some(&self.selection);
             let mut encoder = self.device.create_command_encoder(&Default::default());
-            self.stroke.render(&self.device, &self.queue, &mut encoder, &target.view, style);
+            self.stroke.render(&self.device, &self.queue, &mut encoder, &target.view, style, selection);
             self.stroke.commit(&mut encoder, &target.texture, rect);
             self.queue.submit([encoder.finish()]);
         }
@@ -98,20 +136,62 @@ impl CanvasRenderer {
     ) {
         if let Some((id, style)) = stroke {
             if let Some(layer) = self.pixels.get(id) {
-                self.stroke.render(&self.device, &self.queue, encoder, &layer.view, style);
+                let selection = self.has_selection.then_some(&self.selection);
+                self.stroke.render(&self.device, &self.queue, encoder, &layer.view, style, selection);
             }
         }
+        let painted = stroke.map(|(id, _)| id);
+        // The view to show for a layer: its pixels, or the stroke preview
+        // while it is being painted on.
+        let view_of = |id: LayerId| -> Option<&wgpu::TextureView> {
+            if painted == Some(id) {
+                Some(self.stroke.preview())
+            } else {
+                Some(&self.pixels.get(id)?.view)
+            }
+        };
+        let shown = |layer: &Layer| layer.props.visible && layer.props.opacity > 0.0;
         let layers: Vec<CompositeLayer<'_>> = document
             .layers()
             .iter()
-            .filter(|layer| layer.props.visible && layer.props.opacity > 0.0)
+            .filter(|layer| shown(layer))
             .filter_map(|layer| {
-                let painting = stroke.is_some_and(|(id, _)| id == layer.id);
-                let view = if painting { self.stroke.preview() } else { &self.pixels.get(layer.id)?.view };
-                Some(CompositeLayer { view, opacity: layer.props.opacity, blend: layer.props.blend })
+                let clip = match document.clip_base(layer.id).filter(|_| layer.props.clip) {
+                    // A clipped layer disappears together with its base.
+                    Some(base) if !shown(base) => return None,
+                    Some(base) => Some(ClipMask { view: view_of(base.id)?, opacity: base.props.opacity }),
+                    // Nothing below to clip to: the layer shows normally.
+                    None => None,
+                };
+                Some(CompositeLayer {
+                    view: view_of(layer.id)?,
+                    opacity: layer.props.opacity,
+                    blend: layer.props.blend,
+                    clip,
+                })
             })
             .collect();
         self.compositor.composite(&self.device, &self.queue, encoder, document.background, &layers);
+    }
+
+    /// The pixels `below` would hold after merging `above` down into it:
+    /// `above` blended over it with its own opacity, mode and clipping.
+    /// Returns `None` if either layer has no pixels. Not to be called while
+    /// a stroke is in progress.
+    pub fn merged_pixels(&mut self, below: LayerId, above: &Layer) -> Option<Vec<u8>> {
+        let (below, top) = (self.pixels.get(below)?, self.pixels.get(above.id)?);
+        let layer = CompositeLayer {
+            view: &top.view,
+            opacity: above.props.opacity,
+            blend: above.props.blend,
+            clip: above.props.clip.then_some(ClipMask { view: &below.view, opacity: 1.0 }),
+        };
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        // The stroke preview is free between strokes and has the right size.
+        let target = self.stroke.preview();
+        self.compositor.blend_into(&self.device, &self.queue, &mut encoder, target, &below.view, &layer, 0);
+        self.queue.submit([encoder.finish()]);
+        Some(read_rgba8(&self.device, &self.queue, self.stroke.preview_texture(), self.bounds()))
     }
 
     /// Updates the view. `canvas_to_screen` maps canvas pixels to physical

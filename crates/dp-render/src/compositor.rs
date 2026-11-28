@@ -9,7 +9,37 @@ use crate::CANVAS_FORMAT;
 struct Params {
     opacity: f32,
     mode: u32,
-    _padding: [u32; 2],
+    clip: u32,
+    clip_opacity: f32,
+}
+
+/// The mode numbers `layer_blend.wgsl` switches on.
+fn shader_mode(blend: BlendMode) -> u32 {
+    match blend {
+        BlendMode::Normal => 0,
+        BlendMode::Multiply => 1,
+        BlendMode::Screen => 2,
+        BlendMode::Overlay => 3,
+        BlendMode::Add => 4,
+        BlendMode::Darken => 5,
+        BlendMode::Lighten => 6,
+        BlendMode::ColorDodge => 7,
+        BlendMode::ColorBurn => 8,
+        BlendMode::HardLight => 9,
+        BlendMode::SoftLight => 10,
+        BlendMode::Difference => 11,
+        BlendMode::Exclusion => 12,
+        BlendMode::Hue => 13,
+        BlendMode::Saturation => 14,
+        BlendMode::Color => 15,
+        BlendMode::Luminosity => 16,
+    }
+}
+
+/// The layer a clipped layer is confined to.
+pub(crate) struct ClipMask<'a> {
+    pub view: &'a wgpu::TextureView,
+    pub opacity: f32,
 }
 
 /// One layer to composite, bottom first.
@@ -17,6 +47,7 @@ pub(crate) struct CompositeLayer<'a> {
     pub view: &'a wgpu::TextureView,
     pub opacity: f32,
     pub blend: BlendMode,
+    pub clip: Option<ClipMask<'a>>,
 }
 
 /// Flattens the layer stack into one texture.
@@ -64,6 +95,53 @@ impl LayerCompositor {
         &self.targets[self.result].0
     }
 
+    /// Writes `layer` blended over `backdrop` into `target`. `slot` picks
+    /// the uniform buffer, which must not be shared by two passes of one
+    /// command encoder.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blend_into(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        backdrop: &wgpu::TextureView,
+        layer: &CompositeLayer<'_>,
+        slot: usize,
+    ) {
+        while self.params.len() <= slot {
+            self.params.push(uniform_buffer(device, "layer blend", size_of::<Params>() as u64));
+        }
+        let params = &self.params[slot];
+        let uniform = Params {
+            opacity: layer.opacity.clamp(0.0, 1.0),
+            mode: shader_mode(layer.blend),
+            clip: layer.clip.is_some().into(),
+            clip_opacity: layer.clip.as_ref().map_or(1.0, |clip| clip.opacity.clamp(0.0, 1.0)),
+        };
+        queue.write_buffer(params, 0, bytemuck::bytes_of(&uniform));
+        // Unclipped layers still need something bound in the mask slot.
+        let mask = layer.clip.as_ref().map_or(layer.view, |clip| clip.view);
+        let texture = |binding, view| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        };
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("layer blend"),
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &[
+                texture(0, backdrop),
+                texture(1, layer.view),
+                wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+                texture(3, mask),
+            ],
+        });
+        let mut pass = color_pass(encoder, "layer blend", target, wgpu::LoadOp::Load);
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
     /// Composites `layers` over an opaque `background`.
     pub fn composite(
         &mut self,
@@ -81,44 +159,10 @@ impl LayerCompositor {
             &self.targets[current].1,
             wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
         ));
-
-        while self.params.len() < layers.len() {
-            self.params.push(uniform_buffer(device, "layer blend", size_of::<Params>() as u64));
-        }
-        for (layer, params) in layers.iter().zip(&self.params) {
-            let uniform = Params {
-                opacity: layer.opacity.clamp(0.0, 1.0),
-                mode: match layer.blend {
-                    BlendMode::Normal => 0,
-                    BlendMode::Multiply => 1,
-                    BlendMode::Screen => 2,
-                    BlendMode::Overlay => 3,
-                    BlendMode::Add => 4,
-                },
-                _padding: [0; 2],
-            };
-            queue.write_buffer(params, 0, bytemuck::bytes_of(&uniform));
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("layer blend"),
-                layout: &self.pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&self.targets[current].1),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(layer.view),
-                    },
-                    wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
-                ],
-            });
+        for (slot, layer) in layers.iter().enumerate() {
             let next = 1 - current;
-            let mut pass = color_pass(encoder, "layer blend", &self.targets[next].1, wgpu::LoadOp::Load);
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.draw(0..3, 0..1);
-            drop(pass);
+            let (target, backdrop) = (self.targets[next].1.clone(), self.targets[current].1.clone());
+            self.blend_into(device, queue, encoder, &target, &backdrop, layer, slot);
             current = next;
         }
         self.result = current;

@@ -13,27 +13,76 @@ use dp_brush::BrushParams;
 use dp_core::{Document, LayerId, LayerProps};
 use dp_input::DeviceKind;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tool {
+    #[default]
+    Brush,
+    /// Bucket fill of the area under the pointer.
+    Fill,
+    SelectRect,
+    SelectLasso,
+    /// Selects the area of similar colour under the pointer.
+    SelectWand,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 5] =
+        [Tool::Brush, Tool::Fill, Tool::SelectRect, Tool::SelectLasso, Tool::SelectWand];
+
+    pub fn is_selection(self) -> bool {
+        matches!(self, Tool::SelectRect | Tool::SelectLasso | Tool::SelectWand)
+    }
+}
+
+/// Settings shared by the bucket fill and the magic wand.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloodSettings {
+    /// Largest per-channel difference from the clicked colour, 0..=255.
+    pub tolerance: u8,
+    /// Compare colours on the whole picture instead of the active layer.
+    pub all_layers: bool,
+    /// Pixels a fill spreads past its edge, to reach under line art.
+    pub grow: u32,
+}
+
+impl Default for FloodSettings {
+    fn default() -> Self {
+        Self { tolerance: 32, all_layers: true, grow: 1 }
+    }
+}
+
 /// Everything the panels own and can edit directly.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiState {
+    pub tool: Tool,
     pub brush: BrushParams,
     /// Index into [`dp_brush::presets`] of the preset the brush started from.
     pub preset: usize,
-    /// Straight sRGB-encoded brush colour.
+    /// Straight sRGB-encoded paint colour.
     pub color: [f32; 3],
+    pub flood: FloodSettings,
     /// Size fields of the "new canvas" dialog while it is open.
     pub new_canvas: Option<[u32; 2]>,
 }
 
 impl Default for UiState {
     fn default() -> Self {
-        Self { brush: dp_brush::presets()[0].params, preset: 0, color: [0.1, 0.1, 0.1], new_canvas: None }
+        Self {
+            tool: Tool::default(),
+            brush: dp_brush::presets()[0].params,
+            preset: 0,
+            color: [0.1, 0.1, 0.1],
+            flood: FloodSettings::default(),
+            new_canvas: None,
+        }
     }
 }
 
 impl UiState {
+    /// Switches to the brush tool with the given preset.
     pub fn select_preset(&mut self, index: usize) {
         if let Some(preset) = dp_brush::presets().get(index) {
+            self.tool = Tool::Brush;
             self.preset = index;
             self.brush = preset.params;
         }
@@ -85,7 +134,10 @@ pub enum Action {
     ActualSize,
     ResetRotation,
     AddLayer,
+    DuplicateLayer(LayerId),
     DeleteLayer(LayerId),
+    /// Merges a layer into the one below it.
+    MergeDown(LayerId),
     /// Moves a layer one step up (towards the top) or down.
     MoveLayer {
         id: LayerId,
@@ -98,6 +150,12 @@ pub enum Action {
         props: LayerProps,
         finished: bool,
     },
+    SelectAll,
+    Deselect,
+    InvertSelection,
+    /// Erases the selected area of the active layer, or the whole layer when
+    /// nothing is selected.
+    ClearSelected,
     /// Answers to the unsaved-changes question.
     UnsavedSave,
     UnsavedDiscard,
@@ -115,7 +173,7 @@ pub struct UiOutput {
 pub fn show(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>) -> UiOutput {
     let mut actions = Vec::new();
     panels::menu_bar(ui, state, frame, &mut actions);
-    panels::brush_panel(ui, state, frame);
+    panels::tool_panel(ui, state, frame);
     panels::layer_panel(ui, frame, &mut actions);
     dialogs::show(ui.ctx(), state, frame, &mut actions);
     UiOutput { canvas_rect: ui.available_rect_before_wrap(), actions }

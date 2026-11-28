@@ -16,7 +16,9 @@ use crate::{check_buffer, IoError};
 pub const DOCUMENT_EXTENSION: &str = "dpaint";
 
 const FORMAT_NAME: &str = "drawpaint";
-const FORMAT_VERSION: u32 = 1;
+/// Version 2 added the `alpha_lock` and `clip` layer properties and more
+/// blend modes. Version 1 files load with those properties off.
+const FORMAT_VERSION: u32 = 2;
 const MANIFEST_PATH: &str = "manifest.json";
 const MERGED_PATH: &str = "merged.png";
 /// A manifest is a few kilobytes; anything far beyond that is not ours.
@@ -211,7 +213,9 @@ mod tests {
             name: "Sombras ñ".to_owned(),
             visible: false,
             opacity: 0.25,
-            blend: BlendMode::Multiply,
+            blend: BlendMode::SoftLight,
+            alpha_lock: true,
+            clip: true,
         };
         history.perform_props(top_id, props, &mut document);
         document.set_active(bottom);
@@ -333,7 +337,10 @@ mod tests {
         // The right size loads, and the out-of-range opacity is clamped.
         write_zip(&path, &[(MANIFEST_PATH, manifest.as_bytes()), ("layers/1.rgba", &[0; BYTES])]);
         let loaded = load_document(&path, 4096).unwrap();
-        assert_eq!(loaded.document.active_layer().props.opacity, 1.0);
+        let props = &loaded.document.active_layer().props;
+        assert_eq!(props.opacity, 1.0);
+        // Properties a version 1 file does not have default to off.
+        assert!(!props.alpha_lock && !props.clip);
         std::fs::remove_file(&path).unwrap();
     }
 }
