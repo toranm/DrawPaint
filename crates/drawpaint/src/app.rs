@@ -156,7 +156,9 @@ impl State {
         self.pointer.poll_native(&mut self.samples);
 
         let response = self.egui_state.on_window_event(&self.window, &event);
-        if response.repaint {
+        // egui asks for a repaint after every event, including the redraw
+        // itself; honouring that one would redraw forever.
+        if response.repaint && event != WindowEvent::RedrawRequested {
             self.window.request_redraw();
         }
 
