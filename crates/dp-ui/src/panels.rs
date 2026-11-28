@@ -40,6 +40,10 @@ pub(crate) fn menu_bar(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>
                 }
                 ui.separator();
                 menu_item(ui, actions, "Borrar", "Supr", Action::ClearSelected);
+                let transform = Button::new("Transformar").shortcut_text("Ctrl+T");
+                if ui.add_enabled(!frame.transforming, transform).clicked() {
+                    actions.push(Action::BeginTransform);
+                }
             });
             ui.menu_button("Selección", |ui| {
                 menu_item(ui, actions, "Seleccionar todo", "Ctrl+A", Action::SelectAll);
@@ -87,10 +91,29 @@ fn tool_name(tool: Tool) -> (&'static str, &'static str) {
     }
 }
 
-pub(crate) fn tool_panel(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>) {
+pub(crate) fn tool_panel(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    frame: &Frame<'_>,
+    actions: &mut Vec<Action>,
+) {
     egui::Panel::left("tools").resizable(false).default_size(SIDE_PANEL_WIDTH).show(ui, |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(4.0);
+            if frame.transforming {
+                ui.heading("Transformar");
+                ui.weak("Arrastra dentro para mover, una esquina para escalar y fuera para rotar.");
+                ui.weak("Mayús al escalar: ancho y alto por separado.");
+                ui.horizontal(|ui| {
+                    if ui.button("Aplicar").on_hover_text("Intro").clicked() {
+                        actions.push(Action::ApplyTransform);
+                    }
+                    if ui.button("Cancelar").on_hover_text("Esc").clicked() {
+                        actions.push(Action::CancelTransform);
+                    }
+                });
+                ui.separator();
+            }
             ui.heading("Herramienta");
             ui.horizontal_wrapped(|ui| {
                 for tool in Tool::ALL {
@@ -159,6 +182,7 @@ pub(crate) fn tool_panel(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'
                 ui.label("[ y ]: tamaño del pincel");
                 ui.label("B: pincel · E: borrador · G: cubo");
                 ui.label("M: rectángulo · L: lazo · W: varita");
+                ui.label("Ctrl+T: transformar");
             });
         });
     });

@@ -10,5 +10,5 @@ pub mod view;
 pub use document::{BlendMode, Document, DocumentError, Layer, LayerId, LayerProps};
 pub use geometry::Rect;
 pub use history::{Edit, History, PixelStore, Snapshot};
-pub use mask::Mask;
+pub use mask::{painted_bounds, Mask};
 pub use view::ViewTransform;

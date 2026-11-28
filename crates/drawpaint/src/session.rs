@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use dp_core::{Document, Edit, History, Layer, LayerId, Mask, Rect, Snapshot, ViewTransform};
 use dp_input::{DeviceKind, Phase, PointerSample};
-use dp_render::{CanvasRenderer, StrokeStyle};
+use dp_render::{CanvasRenderer, Preview, StrokeStyle};
 use dp_ui::{Action, FloodSettings, Frame, PointerInfo, Tool, UiState};
-use glam::{vec2, Vec2};
+use glam::{vec2, Affine2, Vec2};
 
 const DEFAULT_CANVAS_SIDE: u32 = 2048;
 /// Memory the undo history may hold before dropping its oldest steps.
@@ -45,6 +45,70 @@ pub struct PointerContext {
     /// Pick the colour under the pointer instead of using the tool.
     pub pick_color: bool,
     pub combine: Combine,
+    /// While scaling a transform, change width and height independently.
+    pub free_scale: bool,
+}
+
+/// Screen distance, in pixels, within which a transform corner is grabbed.
+const HANDLE_RADIUS: f32 = 14.0;
+const MIN_TRANSFORM_SCALE: f32 = 0.01;
+
+enum TransformDrag {
+    Move {
+        last: Vec2,
+    },
+    /// `start` is the grab point relative to the centre, before rotation.
+    Scale {
+        start: Vec2,
+        start_scale: Vec2,
+        free: bool,
+    },
+    Rotate {
+        start_angle: f32,
+        start_rotation: f32,
+    },
+}
+
+/// Layer content lifted off the canvas while it is moved, scaled or rotated.
+struct Transform {
+    layer: LayerId,
+    /// The whole layer as it was before the content was lifted.
+    original: Vec<u8>,
+    /// Size of the lifted content in pixels, including a transparent border.
+    size: Vec2,
+    /// Where the content's centre started, in canvas pixels.
+    origin: Vec2,
+    translation: Vec2,
+    scale: Vec2,
+    rotation: f32,
+    drag: Option<TransformDrag>,
+}
+
+impl Transform {
+    fn center(&self) -> Vec2 {
+        self.origin + self.translation
+    }
+
+    /// Maps the lifted content's pixels to canvas pixels.
+    fn matrix(&self) -> Affine2 {
+        Affine2::from_scale_angle_translation(self.scale, self.rotation, self.center())
+            * Affine2::from_translation(-self.size * 0.5)
+    }
+
+    fn is_identity(&self) -> bool {
+        self.translation == Vec2::ZERO && self.scale == Vec2::ONE && self.rotation == 0.0
+    }
+
+    fn corners(&self) -> [Vec2; 4] {
+        let matrix = self.matrix();
+        [Vec2::ZERO, vec2(self.size.x, 0.0), self.size, vec2(0.0, self.size.y)]
+            .map(|corner| matrix.transform_point2(corner))
+    }
+
+    /// `pos` relative to the centre with the rotation undone.
+    fn unrotated(&self, pos: Vec2) -> Vec2 {
+        Vec2::from_angle(-self.rotation).rotate(pos - self.center())
+    }
 }
 
 /// A selection being dragged out, in canvas coordinates.
@@ -76,6 +140,7 @@ pub struct Session {
     fit_pending: bool,
     stroke: Option<Stroke>,
     selection_drag: Option<SelectionDrag>,
+    transform: Option<Transform>,
     dab_scratch: Vec<Dab>,
     composite_dirty: bool,
 
@@ -107,6 +172,7 @@ impl Session {
             fit_pending: true,
             stroke: None,
             selection_drag: None,
+            transform: None,
             dab_scratch: Vec::new(),
             composite_dirty: true,
             awaiting_confirmation: None,
@@ -126,6 +192,15 @@ impl Session {
     /// Whether a stroke or a selection drag is in progress.
     pub fn is_painting(&self) -> bool {
         self.stroke.is_some() || self.selection_drag.is_some()
+    }
+
+    pub fn is_transforming(&self) -> bool {
+        self.transform.is_some()
+    }
+
+    /// Corners of the content being transformed, in canvas coordinates.
+    pub fn transform_outline(&self) -> Option<[Vec2; 4]> {
+        self.transform.as_ref().map(Transform::corners)
     }
 
     /// Outline of the selection being dragged out, as a closed polygon in
@@ -166,6 +241,7 @@ impl Session {
             rotation_degrees: self.view.rotation.to_degrees(),
             max_canvas_side,
             pointer,
+            transforming: self.transform.is_some(),
             confirm_unsaved: self.awaiting_confirmation.is_some(),
             error: self.error.as_deref(),
         }
@@ -181,6 +257,11 @@ impl Session {
     /// Handles one pointer sample with the active tool.
     pub fn pointer(&mut self, sample: &PointerSample, context: PointerContext, ui: &mut UiState) {
         let pos = self.view.to_canvas(sample.pos);
+        if self.transform.is_some() {
+            // While content is lifted, the pointer only manipulates it.
+            self.transform_pointer(pos, sample.phase, context);
+            return;
+        }
         match sample.phase {
             Phase::Down if context.may_start && context.pick_color => self.pick_color(pos, ui),
             Phase::Down if context.may_start => match ui.tool {
@@ -314,6 +395,157 @@ impl Session {
         self.modified = true;
         self.composite_dirty = true;
         true
+    }
+
+    // --- Transform ---------------------------------------------------------
+
+    /// Lifts the selected content of the active layer, or all of its
+    /// content, so it can be moved, scaled and rotated.
+    fn begin_transform(&mut self) {
+        if self.transform.is_some() {
+            return;
+        }
+        let Some(layer) = self.paintable_layer() else { return };
+        let bounds = self.renderer.bounds();
+        let original = self.renderer.pixels().read_rect(layer.id, bounds);
+        let mut lifted = original.clone();
+        if let Some(selection) = self.document.selection() {
+            selection.retain(bounds, &mut lifted);
+        }
+        let area = dp_core::painted_bounds(bounds, &lifted);
+        if area.is_empty() {
+            self.error = Some("No hay nada que transformar en la capa activa.".to_owned());
+            return;
+        }
+
+        // The lifted content gets a transparent border one pixel wide, so
+        // its edges stay smooth when rotated or scaled.
+        let (width, height) = (area.width as usize, area.height as usize);
+        let (padded_width, padded_height) = (width + 2, height + 2);
+        let mut floating = vec![0u8; padded_width * padded_height * 4];
+        // What stays on the layer: the area without the lifted content.
+        let mut remaining = vec![0u8; area.byte_len()];
+        for y in 0..height {
+            let source = ((area.y as usize + y) * bounds.width as usize + area.x as usize) * 4;
+            let row = source..source + width * 4;
+            let target = ((y + 1) * padded_width + 1) * 4;
+            floating[target..target + width * 4].copy_from_slice(&lifted[row.clone()]);
+            let rest = &mut remaining[y * width * 4..(y + 1) * width * 4];
+            for ((rest, original), lifted) in rest.iter_mut().zip(&original[row.clone()]).zip(&lifted[row]) {
+                *rest = original - lifted;
+            }
+        }
+        self.renderer.pixels().write_rect(layer.id, area, &remaining);
+        self.renderer.set_floating((padded_width as u32, padded_height as u32), &floating);
+        self.transform = Some(Transform {
+            layer: layer.id,
+            original,
+            size: vec2(padded_width as f32, padded_height as f32),
+            origin: vec2(area.x as f32, area.y as f32) + vec2(width as f32, height as f32) * 0.5,
+            translation: Vec2::ZERO,
+            scale: Vec2::ONE,
+            rotation: 0.0,
+            drag: None,
+        });
+        self.composite_dirty = true;
+    }
+
+    fn transform_pointer(&mut self, pos: Vec2, phase: Phase, context: PointerContext) {
+        let zoom = self.view.zoom;
+        let Some(transform) = &mut self.transform else { return };
+        // On a small box the handles shrink, so its inside stays grabbable.
+        let shortest_side = (transform.size * transform.scale.abs()).min_element();
+        let handle_radius = (HANDLE_RADIUS / zoom).min(shortest_side * 0.25);
+        match phase {
+            Phase::Down if context.may_start => {
+                let local = transform.matrix().inverse().transform_point2(pos);
+                let on_corner =
+                    transform.corners().iter().any(|corner| corner.distance(pos) <= handle_radius);
+                let inside = local.cmpge(Vec2::ZERO).all() && local.cmple(transform.size).all();
+                transform.drag = Some(if on_corner {
+                    TransformDrag::Scale {
+                        start: transform.unrotated(pos),
+                        start_scale: transform.scale,
+                        free: context.free_scale,
+                    }
+                } else if inside {
+                    TransformDrag::Move { last: pos }
+                } else {
+                    let offset = pos - transform.center();
+                    TransformDrag::Rotate {
+                        start_angle: offset.to_angle(),
+                        start_rotation: transform.rotation,
+                    }
+                });
+            }
+            Phase::Move => match &mut transform.drag {
+                Some(TransformDrag::Move { last }) => {
+                    let delta = pos - *last;
+                    *last = pos;
+                    transform.translation += delta;
+                }
+                Some(TransformDrag::Scale { start, start_scale, free }) => {
+                    let (start, start_scale, free) = (*start, *start_scale, *free);
+                    let current = transform.unrotated(pos);
+                    let factor = if free {
+                        // Each axis follows the pointer on its own.
+                        let ratio = current / start;
+                        Vec2::select(start.abs().cmpgt(Vec2::splat(1e-3)), ratio, Vec2::ONE)
+                    } else {
+                        Vec2::splat(current.length() / start.length().max(1e-3))
+                    };
+                    let scale = start_scale * factor;
+                    // Never collapse to nothing, but keep flips.
+                    transform.scale = scale.signum() * scale.abs().max(Vec2::splat(MIN_TRANSFORM_SCALE));
+                }
+                Some(TransformDrag::Rotate { start_angle, start_rotation }) => {
+                    let (start_angle, start_rotation) = (*start_angle, *start_rotation);
+                    let angle = (pos - transform.center()).to_angle();
+                    transform.rotation = start_rotation + angle - start_angle;
+                }
+                None => {}
+            },
+            Phase::Up => transform.drag = None,
+            Phase::Down | Phase::Hover => {}
+        }
+        self.composite_dirty = true;
+    }
+
+    /// Puts the lifted content back onto its layer where it now stands, as
+    /// one undo step. The selection, which no longer matches the content,
+    /// is dropped in the same step.
+    fn apply_transform(&mut self) {
+        let Some(transform) = self.transform.take() else { return };
+        if transform.is_identity() {
+            self.restore_lifted(transform);
+            return;
+        }
+        self.renderer.commit_floating(transform.layer, transform.matrix());
+        let bounds = self.renderer.bounds();
+        let snapshot = Snapshot::new(bounds, &transform.original);
+        let mut undo = vec![Edit::Pixels { layer: transform.layer, snapshot }];
+        if self.document.selection().is_some() {
+            // Performed directly so that it joins the pixels in one step.
+            undo.extend(Edit::SetSelection(None).apply(&mut self.document, self.renderer.pixels()));
+            self.sync_selection();
+        }
+        self.history.record(Edit::Group(undo));
+        self.modified = true;
+        self.composite_dirty = true;
+    }
+
+    fn cancel_transform(&mut self) {
+        if let Some(transform) = self.transform.take() {
+            self.restore_lifted(transform);
+        }
+    }
+
+    /// Returns the layer to how it was before its content was lifted.
+    fn restore_lifted(&mut self, transform: Transform) {
+        let bounds = self.renderer.bounds();
+        self.renderer.pixels().write_rect(transform.layer, bounds, &transform.original);
+        self.renderer.clear_floating();
+        self.composite_dirty = true;
     }
 
     // --- Fill and selection ----------------------------------------------
@@ -482,6 +714,14 @@ impl Session {
                 return;
             }
             _ if self.is_blocked() => return,
+            Action::ApplyTransform => {
+                self.apply_transform();
+                return;
+            }
+            Action::CancelTransform => {
+                self.cancel_transform();
+                return;
+            }
             _ => {}
         }
 
@@ -489,6 +729,9 @@ impl Session {
         let view_only = matches!(action, Action::FitView | Action::ActualSize | Action::ResetRotation);
         if !view_only {
             self.finish_stroke();
+            // Anything else acts on the layers as they are, so content
+            // being transformed is put down first.
+            self.apply_transform();
         }
         let center = vec2(canvas_rect.center().x, canvas_rect.center().y);
         let changed = match action {
@@ -535,6 +778,11 @@ impl Session {
                 }
                 false
             }
+            Action::BeginTransform => {
+                self.begin_transform();
+                false
+            }
+            Action::ApplyTransform | Action::CancelTransform => false,
             Action::ClearSelected => {
                 // Marks the document modified itself when pixels change.
                 self.clear_selected();
@@ -658,6 +906,7 @@ impl Session {
         self.modified = false;
         self.stroke = None;
         self.selection_drag = None;
+        self.transform = None;
         self.fit_pending = true;
         self.composite_dirty = true;
     }
@@ -784,8 +1033,9 @@ impl Session {
     }
 
     fn composite(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        let stroke = self.stroke.as_ref().map(|stroke| (stroke.layer, stroke.style));
-        self.renderer.composite(encoder, &self.document, stroke);
+        let stroke = self.stroke.as_ref().map(|stroke| (stroke.layer, Preview::Stroke(stroke.style)));
+        let lifted = self.transform.as_ref().map(|t| (t.layer, Preview::Floating(t.matrix())));
+        self.renderer.composite(encoder, &self.document, stroke.or(lifted));
         self.composite_dirty = false;
     }
 
@@ -889,7 +1139,7 @@ mod tests {
     }
 
     const PAINT: PointerContext =
-        PointerContext { may_start: true, pick_color: false, combine: Combine::Replace };
+        PointerContext { may_start: true, pick_color: false, combine: Combine::Replace, free_scale: false };
     const PICK: PointerContext = PointerContext { pick_color: true, ..PAINT };
 
     const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -1280,5 +1530,163 @@ mod tests {
         // The bottom layer has nothing below to merge into.
         session.apply(Action::MergeDown(bottom), CANVAS_AREA);
         assert_eq!(session.document.layers().len(), 2);
+    }
+
+    /// A red square covering canvas pixels 10..20 on both axes.
+    fn red_square(session: &mut Session, ui: &mut UiState) {
+        ui.tool = Tool::SelectRect;
+        drag(session, ui, (10.0, 10.0), (20.0, 20.0), Combine::Replace);
+        ui.tool = Tool::Fill;
+        ui.color = [1.0, 0.0, 0.0];
+        ui.flood = FloodSettings { tolerance: 0, all_layers: false, grow: 0 };
+        click(session, ui, 15.0, 15.0);
+        session.apply(Action::Deselect, CANVAS_AREA);
+    }
+
+    #[test]
+    fn transform_moves_content_and_undoes_in_one_step() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        red_square(&mut session, &mut ui);
+        let before = flat(&mut session);
+
+        session.apply(Action::BeginTransform, CANVAS_AREA);
+        assert!(session.is_transforming());
+        // Lifting alone changes nothing on screen.
+        assert_eq!(flat_with_preview(&mut session), before);
+
+        // Drag from inside the box: the content follows the pointer.
+        drag(&mut session, &mut ui, (15.0, 15.0), (35.0, 25.0), Combine::Replace);
+        let preview = flat_with_preview(&mut session);
+        assert_eq!(pixel(&preview, 35, 25), RED);
+        assert_eq!(pixel(&preview, 15, 15), WHITE);
+
+        session.apply(Action::ApplyTransform, CANVAS_AREA);
+        assert!(!session.is_transforming());
+        let moved = flat(&mut session);
+        assert_eq!(pixel(&moved, 31, 21), RED);
+        assert_eq!(pixel(&moved, 38, 28), RED);
+        assert_eq!(pixel(&moved, 29, 21), WHITE);
+        assert_eq!(pixel(&moved, 15, 15), WHITE);
+
+        session.apply(Action::Undo, CANVAS_AREA);
+        assert_eq!(flat(&mut session), before);
+        session.apply(Action::Redo, CANVAS_AREA);
+        assert_eq!(flat(&mut session), moved);
+    }
+
+    /// The picture as the window shows it, work in progress included.
+    fn flat_with_preview(session: &mut Session) -> Vec<u8> {
+        session.composite_dirty = true;
+        session.refresh_composite();
+        session.renderer.read_composite(session.renderer.bounds())
+    }
+
+    #[test]
+    fn transform_cancel_and_untouched_apply_change_nothing() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        red_square(&mut session, &mut ui);
+        let before = flat(&mut session);
+        let bounds = session.renderer.bounds();
+        let layer = session.document.active();
+        let pixels_before = session.renderer.pixels().read_rect(layer, bounds);
+
+        session.apply(Action::BeginTransform, CANVAS_AREA);
+        drag(&mut session, &mut ui, (15.0, 15.0), (40.0, 30.0), Combine::Replace);
+        session.apply(Action::CancelTransform, CANVAS_AREA);
+        assert_eq!(flat(&mut session), before);
+        assert_eq!(session.renderer.pixels().read_rect(layer, bounds), pixels_before);
+
+        // Applying without having moved anything is not an undo step.
+        let had_undo_steps = session.history.can_redo();
+        session.apply(Action::BeginTransform, CANVAS_AREA);
+        session.apply(Action::ApplyTransform, CANVAS_AREA);
+        assert_eq!(session.renderer.pixels().read_rect(layer, bounds), pixels_before);
+        assert_eq!(session.history.can_redo(), had_undo_steps);
+        session.apply(Action::Undo, CANVAS_AREA);
+        // The newest undo step is still the deselect from before: undoing
+        // it brings the selection back.
+        assert!(session.document.selection().is_some());
+    }
+
+    #[test]
+    fn transform_lifts_only_the_selection() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        // A red bar across the canvas; only its left part gets selected.
+        divided_canvas(&mut session, &mut ui);
+        ui.tool = Tool::SelectRect;
+        drag(&mut session, &mut ui, (0.0, 15.0), (20.0, 35.0), Combine::Replace);
+        let selection = session.document.selection().cloned();
+
+        session.apply(Action::BeginTransform, CANVAS_AREA);
+        drag(&mut session, &mut ui, (10.0, 24.0), (10.0, 40.0), Combine::Replace);
+        // Another action while transforming puts the content down first.
+        session.apply(Action::AddLayer, CANVAS_AREA);
+        assert!(!session.is_transforming());
+        let image = flat(&mut session);
+        assert_eq!(pixel(&image, 10, 40), RED, "the selected part moved down");
+        assert_eq!(pixel(&image, 10, 24), WHITE, "and left a hole behind");
+        assert_eq!(pixel(&image, 40, 24), RED, "the rest of the bar stayed");
+        assert!(session.document.selection().is_none(), "the selection is dropped");
+
+        // Undo the new layer, then the transform: pixels and selection return together.
+        session.apply(Action::Undo, CANVAS_AREA);
+        session.apply(Action::Undo, CANVAS_AREA);
+        assert_eq!(pixel(&flat(&mut session), 10, 24), RED);
+        assert_eq!(session.document.selection().cloned(), selection);
+    }
+
+    #[test]
+    fn transform_scales_and_rotates() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        red_square(&mut session, &mut ui);
+
+        // Dragging a corner away from the centre scales uniformly. The box
+        // is one pixel larger than the content on each side, so its corner
+        // sits at (21, 21), 6 px from the centre on each axis.
+        session.apply(Action::BeginTransform, CANVAS_AREA);
+        drag(&mut session, &mut ui, (21.0, 21.0), (27.0, 27.0), Combine::Replace);
+        session.apply(Action::ApplyTransform, CANVAS_AREA);
+        let image = flat(&mut session);
+        // Twice the size around the same centre: 5..25.
+        assert_eq!(pixel(&image, 7, 7), RED);
+        assert_eq!(pixel(&image, 23, 23), RED);
+        assert_eq!(pixel(&image, 3, 3), WHITE);
+        assert_eq!(pixel(&image, 27, 27), WHITE);
+
+        // Shift scales one axis at a time: halve the width only.
+        session.apply(Action::BeginTransform, CANVAS_AREA);
+        let free = PointerContext { free_scale: true, ..PAINT };
+        session.pointer(&sample(Phase::Down, 26.0, 26.0), free, &mut ui);
+        session.pointer(&sample(Phase::Move, 20.5, 26.0), free, &mut ui);
+        session.pointer(&sample(Phase::Up, 20.5, 26.0), free, &mut ui);
+        session.apply(Action::ApplyTransform, CANVAS_AREA);
+        let image = flat(&mut session);
+        // Width 20 -> 10 (10..20), height unchanged (5..25).
+        assert_eq!(pixel(&image, 15, 7), RED);
+        assert_eq!(pixel(&image, 7, 15), WHITE);
+        assert_eq!(pixel(&image, 22, 15), WHITE);
+
+        // Dragging outside the box rotates: a quarter turn makes the tall
+        // bar a wide one.
+        session.apply(Action::BeginTransform, CANVAS_AREA);
+        drag(&mut session, &mut ui, (45.0, 15.0), (15.0, 45.0), Combine::Replace);
+        session.apply(Action::ApplyTransform, CANVAS_AREA);
+        let image = flat(&mut session);
+        assert_eq!(pixel(&image, 7, 15), RED);
+        assert_eq!(pixel(&image, 23, 15), RED);
+        assert_eq!(pixel(&image, 15, 7), WHITE);
+        assert_eq!(pixel(&image, 15, 23), WHITE);
+    }
+
+    #[test]
+    fn transform_needs_content() {
+        let Some((_turn, mut session)) = session() else { return };
+        session.apply(Action::BeginTransform, CANVAS_AREA);
+        assert!(!session.is_transforming());
+        assert!(session.error.is_some());
     }
 }

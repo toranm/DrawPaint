@@ -231,6 +231,22 @@ impl Mask {
         });
     }
 
+    /// Keeps premultiplied RGBA8 `pixels` only where the mask covers,
+    /// clearing the rest: what is left is the masked part of the picture.
+    pub fn retain(&self, rect: Rect, pixels: &mut [u8]) {
+        assert_eq!(pixels.len(), rect.byte_len(), "pixels do not match their rectangle");
+        assert!(rect.x + rect.width <= self.width && rect.y + rect.height <= self.height);
+        for (row, y) in (rect.y..rect.y + rect.height).enumerate() {
+            let mask_row = &self.data[(y * self.width + rect.x) as usize..][..rect.width as usize];
+            let pixel_row = &mut pixels[row * rect.width as usize * 4..][..rect.width as usize * 4];
+            for (pixel, &coverage) in pixel_row.chunks_exact_mut(4).zip(mask_row) {
+                for channel in pixel.iter_mut() {
+                    *channel = ((u16::from(*channel) * u16::from(coverage) + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+
     fn for_each_covered(&self, rect: Rect, pixels: &mut [u8], mut apply: impl FnMut(&mut [u8], f32)) {
         assert_eq!(pixels.len(), rect.byte_len(), "pixels do not match their rectangle");
         assert!(rect.x + rect.width <= self.width && rect.y + rect.height <= self.height);
@@ -246,10 +262,50 @@ impl Mask {
     }
 }
 
+/// Smallest canvas rectangle holding every pixel of `pixels` that is not
+/// fully transparent. `pixels` is RGBA8 covering `rect` of the canvas.
+pub fn painted_bounds(rect: Rect, pixels: &[u8]) -> Rect {
+    assert_eq!(pixels.len(), rect.byte_len(), "pixels do not match their rectangle");
+    let width = rect.width as usize;
+    let (mut left, mut right, mut top, mut bottom) = (usize::MAX, 0, usize::MAX, 0);
+    for (y, row) in pixels.chunks_exact((width * 4).max(1)).enumerate() {
+        let mut painted = row.chunks_exact(4).enumerate().filter(|(_, pixel)| pixel[3] != 0).map(|(x, _)| x);
+        if let Some(first) = painted.next() {
+            left = left.min(first);
+            right = right.max(painted.next_back().unwrap_or(first));
+            top = top.min(y);
+            bottom = y;
+        }
+    }
+    if left == usize::MAX {
+        return Rect::EMPTY;
+    }
+    Rect::new(rect.x + left as u32, rect.y + top as u32, (right - left + 1) as u32, (bottom - top + 1) as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use glam::vec2;
+
+    #[test]
+    fn retain_keeps_only_the_masked_part() {
+        let mask = Mask::from_rect(3, 1, Rect::new(1, 0, 1, 1));
+        let mut pixels = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        mask.retain(Rect::from_size(3, 1), &mut pixels);
+        assert_eq!(pixels, [0, 0, 0, 0, 50, 60, 70, 80, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn painted_bounds_are_tight() {
+        // A 4x3 area at canvas position (10, 20) with paint at two pixels.
+        let rect = Rect::new(10, 20, 4, 3);
+        let mut pixels = vec![0u8; rect.byte_len()];
+        pixels[(4 + 1) * 4 + 3] = 255; // (1, 1)
+        pixels[(2 * 4 + 3) * 4 + 3] = 1; // (3, 2)
+        assert_eq!(painted_bounds(rect, &pixels), Rect::new(11, 21, 3, 2));
+        assert_eq!(painted_bounds(rect, &vec![0; rect.byte_len()]), Rect::EMPTY);
+    }
 
     /// Renders a mask as rows of '#' and '.' for readable assertions.
     fn picture(mask: &Mask) -> Vec<String> {

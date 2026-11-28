@@ -237,8 +237,14 @@ impl State {
 
     fn shortcut(&mut self, key: &Key, repeat: bool) {
         use dp_ui::Action;
-        if *key == Key::Named(NamedKey::Delete) && !repeat {
-            self.session.apply(Action::ClearSelected, self.canvas_rect);
+        let named = match key {
+            Key::Named(NamedKey::Delete) => Some(Action::ClearSelected),
+            Key::Named(NamedKey::Enter) if self.session.is_transforming() => Some(Action::ApplyTransform),
+            Key::Named(NamedKey::Escape) if self.session.is_transforming() => Some(Action::CancelTransform),
+            _ => None,
+        };
+        if let Some(action) = named.filter(|_| !repeat) {
+            self.session.apply(action, self.canvas_rect);
             self.window.request_redraw();
             return;
         }
@@ -255,6 +261,7 @@ impl State {
             (true, false, "e") => Some(Action::Export),
             (true, false, "0") => Some(Action::FitView),
             (true, false, "1") => Some(Action::ActualSize),
+            (true, false, "t") => Some(Action::BeginTransform),
             (true, false, "a") => Some(Action::SelectAll),
             (true, false, "d") => Some(Action::Deselect),
             (true, true, "i") => Some(Action::InvertSelection),
@@ -317,6 +324,7 @@ impl State {
                 } else {
                     Combine::Replace
                 },
+                free_scale: self.modifiers.shift_key(),
             };
             self.session.pointer(sample, context, &mut self.ui);
         }
@@ -357,7 +365,22 @@ impl State {
                 painter.add(egui::Shape::closed_line(points.clone(), (2.0, egui::Color32::BLACK)));
                 painter.add(egui::Shape::closed_line(points, (1.0, egui::Color32::WHITE)));
             }
-            if show_outline && self.ui.tool == Tool::Brush {
+            if let Some(corners) = self.session.transform_outline() {
+                // Box and corner handles of the content being transformed.
+                let corners: Vec<egui::Pos2> = corners
+                    .iter()
+                    .map(|corner| self.session.view.to_screen(*corner) / pixels_per_point)
+                    .map(|corner| egui::pos2(corner.x, corner.y))
+                    .collect();
+                painter.add(egui::Shape::closed_line(corners.clone(), (2.0, egui::Color32::BLACK)));
+                painter.add(egui::Shape::closed_line(corners.clone(), (1.0, egui::Color32::WHITE)));
+                for corner in corners {
+                    painter.circle_filled(corner, 5.0, egui::Color32::WHITE);
+                    painter.circle_stroke(corner, 5.0, (1.0, egui::Color32::BLACK));
+                }
+            }
+            let brushing = self.ui.tool == Tool::Brush && !self.session.is_transforming();
+            if show_outline && brushing {
                 // Brush outline at the cursor, at its on-canvas size.
                 let radius = self.ui.brush.size * 0.5 * self.session.view.zoom / pixels_per_point;
                 let center = egui::pos2(cursor.x, cursor.y) / pixels_per_point;

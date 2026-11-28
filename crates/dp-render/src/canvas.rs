@@ -3,12 +3,24 @@ use dp_core::{Document, Layer, LayerId, Mask, PixelStore, Rect};
 use glam::{Affine2, Vec2};
 
 use crate::compositor::{ClipMask, CompositeLayer, LayerCompositor};
+use crate::floating::FloatingLayer;
 use crate::pixels::LayerPixels;
 use crate::present::CanvasPresenter;
 use crate::stroke::{StrokeLayer, StrokeStyle};
 use crate::util::{create_texture, extent, read_rgba8, texture_origin};
 
 const SELECTION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+
+/// Work in progress on one layer, shown in place of the layer until it is
+/// committed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Preview {
+    /// The brush stroke being drawn.
+    Stroke(StrokeStyle),
+    /// Floating content placed by this matrix, from its texels to canvas
+    /// pixels.
+    Floating(Affine2),
+}
 
 /// Everything on the GPU that belongs to one document: its layers, the
 /// stroke in progress, the flattened image and its on-screen presentation.
@@ -21,6 +33,7 @@ pub struct CanvasRenderer {
     size: (u32, u32),
     pixels: LayerPixels,
     stroke: StrokeLayer,
+    floating: FloatingLayer,
     compositor: LayerCompositor,
     presenter: CanvasPresenter,
     selection_texture: wgpu::Texture,
@@ -61,6 +74,7 @@ impl CanvasRenderer {
             size,
             pixels,
             stroke: StrokeLayer::new(device, queue, size),
+            floating: FloatingLayer::new(device),
             compositor,
             presenter,
             selection_texture,
@@ -126,21 +140,68 @@ impl CanvasRenderer {
         before
     }
 
-    /// Flattens the visible layers. `stroke` names the layer being painted
-    /// on, if any, so the stroke in progress shows in place.
+    /// Lifts premultiplied RGBA8 `pixels` of the given size off the canvas,
+    /// to be shown through [`Preview::Floating`] and finally committed with
+    /// [`CanvasRenderer::commit_floating`].
+    pub fn set_floating(&mut self, size: (u32, u32), pixels: &[u8]) {
+        self.floating.set(&self.device, &self.queue, size, pixels);
+    }
+
+    /// Discards the floating content.
+    pub fn clear_floating(&mut self) {
+        self.floating.clear();
+    }
+
+    /// Draws the floating content into `layer` permanently, placed by
+    /// `float_to_canvas`, and discards it.
+    pub fn commit_floating(&mut self, layer: LayerId, float_to_canvas: Affine2) {
+        if let Some(target) = self.pixels.get(layer) {
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            let preview = self.stroke.preview();
+            self.floating.render(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                preview,
+                &target.view,
+                float_to_canvas,
+            );
+            self.stroke.commit(&mut encoder, &target.texture, self.bounds());
+            self.queue.submit([encoder.finish()]);
+        }
+        self.floating.clear();
+    }
+
+    /// Flattens the visible layers. `preview` names the layer being worked
+    /// on, if any, so the work in progress shows in place.
     pub fn composite(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         document: &Document,
-        stroke: Option<(LayerId, StrokeStyle)>,
+        preview: Option<(LayerId, Preview)>,
     ) {
-        if let Some((id, style)) = stroke {
+        if let Some((id, preview)) = preview {
             if let Some(layer) = self.pixels.get(id) {
-                let selection = self.has_selection.then_some(&self.selection);
-                self.stroke.render(&self.device, &self.queue, encoder, &layer.view, style, selection);
+                match preview {
+                    Preview::Stroke(style) => {
+                        let selection = self.has_selection.then_some(&self.selection);
+                        self.stroke.render(&self.device, &self.queue, encoder, &layer.view, style, selection);
+                    }
+                    Preview::Floating(float_to_canvas) => {
+                        let target = self.stroke.preview();
+                        self.floating.render(
+                            &self.device,
+                            &self.queue,
+                            encoder,
+                            target,
+                            &layer.view,
+                            float_to_canvas,
+                        );
+                    }
+                }
             }
         }
-        let painted = stroke.map(|(id, _)| id);
+        let painted = preview.map(|(id, _)| id);
         // The view to show for a layer: its pixels, or the stroke preview
         // while it is being painted on.
         let view_of = |id: LayerId| -> Option<&wgpu::TextureView> {

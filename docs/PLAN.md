@@ -300,24 +300,35 @@ Los tests de render exigen un adaptador gráfico en CI (`DP_REQUIRE_GPU=1`): WAR
 
 **Fase 0 — cerrada.** Backend de lápiz validado en Windows con una XP-Pen Deco 01 V3 (presión, inclinación, puntos intermedios y precisión). Sin probar todavía: pantallas con lápiz y otras marcas.
 
-**Fase 1 (v0.1) — implementada, pendiente de prueba con tableta.**
+**Fase 1 (v0.1) — cerrada.** Probada en Windows con la tableta.
 
-Hecho:
+**Fase 2 (v0.2) — en curso.**
 
-- Capas raster: crear, borrar, reordenar, visibilidad, nombre, opacidad y modos normal, multiplicar, trama, superponer y sumar.
-- Motor de pincel con búfer de trazo (la opacidad limita el trazo completo), 5 presets, curva de presión y estabilizador.
-- Borrador real (transparencia), cuentagotas y selector de color.
-- Deshacer/rehacer con rectángulos sucios comprimidos y presupuesto de memoria.
-- Guardar/abrir `.dpaint`, abrir PNG/JPEG, exportar PNG/JPEG, aviso de cambios sin guardar.
-- Atajos esenciales.
+Hecho (pendiente de prueba con tableta):
 
-Diferencias respecto al diseño de la sección 3, a resolver más adelante:
+- Capas: 12 modos de fusión más (17 en total), recorte a la capa inferior, bloqueo de alfa, duplicar y fusionar hacia abajo.
+- Cubo de relleno con tolerancia, referencia a todas las capas o a la activa, y expansión de borde.
+- Selección con rectángulo, lazo y varita; añadir y quitar; seleccionar todo, deseleccionar, invertir y borrar. Pinceles y cubo respetan la selección.
+- Transformación (mover, escalar, rotar) de la capa o de la selección.
+- Formato `.dpaint` versión 2 (propiedades nuevas de capa); la versión 1 se sigue abriendo.
 
-- **Compresión del `.dpaint`**: Deflate del propio ZIP en lugar de zstd, y capas completas en lugar de recortadas a su caja delimitadora. Deflate es Rust puro y evita depender de un compilador de C. El formato lleva número de versión para poder cambiarlo.
-- **Estabilizador**: suavizado exponencial por muestra; la interpolación Catmull-Rom y el modo "cuerda" quedan para la fase 3.
-- **Composición**: se recomponen todas las capas cuando algo cambia, sin la caché "debajo/encima" (fase 2).
-- **Readback síncrono** al terminar cada trazo para el deshacer; pasará a asíncrono si se nota con lienzos grandes.
+Pendiente de la fase 2, en el orden previsto:
+
+1. Autoguardado y recuperación tras un cierre inesperado.
+2. Timelapse: captura y exportación a secuencia y GIF.
+3. Degradado; difumino y desenfoque como pinceles.
+4. Carpetas de capas y caché de composición.
+5. Gestos táctiles y rechazo de palma.
+6. Galería de inicio.
+
+Limitaciones conocidas de lo ya hecho:
+
+- **Recorte con base translúcida**: si la capa base tiene opacidad menor que 100 %, la capa recortada se mezcla de forma aproximada (deja ver parte de la base). El resultado exacto exige componer el grupo aparte; se hará junto con las carpetas.
+- **Transformación**: interpolación bilineal, sin filtrado al reducir mucho (puede verse dentado); sin transformación libre de esquinas, perspectiva ni malla (fase 4). Al aplicarla se pierde la selección.
+- **Selección**: bordes sin suavizar y sin difuminado, expansión ni contracción; el contorno no está animado. No se guarda en el archivo.
+- **Cubo**: sin cierre de huecos (fase 4).
+- **Compresión del `.dpaint`**: Deflate del propio ZIP en lugar de zstd, y capas completas en lugar de recortadas. El formato lleva número de versión para poder cambiarlo.
+- **Estabilizador**: suavizado exponencial por muestra; Catmull-Rom y el modo "cuerda" quedan para la fase 3.
+- **Readback síncrono** al terminar cada trazo, y lectura de la capa completa en el cubo, la varita y la transformación; pasará a asíncrono si se nota con lienzos grandes.
 - **Sin descarga de capas a RAM** ni límite de capas por VRAM todavía: el máximo es fijo (256).
-- **Latencia (spike R2)**: sin medir. Ahora que existe el búfer de trazo ya es representativo medirla.
-
-Siguiente: fase 2 (selección, relleno, transformación, recorte y bloqueo de alfa, carpetas, autoguardado, timelapse, gestos táctiles).
+- **Latencia (spike R2)**: sin medir.

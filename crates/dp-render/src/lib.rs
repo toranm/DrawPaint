@@ -8,12 +8,13 @@
 
 mod canvas;
 mod compositor;
+mod floating;
 mod pixels;
 mod present;
 mod stroke;
 mod util;
 
-pub use canvas::CanvasRenderer;
+pub use canvas::{CanvasRenderer, Preview};
 pub use stroke::StrokeStyle;
 
 /// Format of layer and composite textures.

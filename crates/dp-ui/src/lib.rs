@@ -112,6 +112,8 @@ pub struct Frame<'a> {
     /// Largest canvas side the graphics device supports.
     pub max_canvas_side: u32,
     pub pointer: PointerInfo,
+    /// Layer content is lifted and being moved, scaled or rotated.
+    pub transforming: bool,
     /// Ask whether to save the unsaved changes before they are lost.
     pub confirm_unsaved: bool,
     /// An error to show until dismissed.
@@ -156,6 +158,11 @@ pub enum Action {
     /// Erases the selected area of the active layer, or the whole layer when
     /// nothing is selected.
     ClearSelected,
+    /// Lifts the selected content of the active layer (or all of it) to
+    /// move, scale and rotate it.
+    BeginTransform,
+    ApplyTransform,
+    CancelTransform,
     /// Answers to the unsaved-changes question.
     UnsavedSave,
     UnsavedDiscard,
@@ -173,7 +180,7 @@ pub struct UiOutput {
 pub fn show(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>) -> UiOutput {
     let mut actions = Vec::new();
     panels::menu_bar(ui, state, frame, &mut actions);
-    panels::tool_panel(ui, state, frame);
+    panels::tool_panel(ui, state, frame, &mut actions);
     panels::layer_panel(ui, frame, &mut actions);
     dialogs::show(ui.ctx(), state, frame, &mut actions);
     UiOutput { canvas_rect: ui.available_rect_before_wrap(), actions }
