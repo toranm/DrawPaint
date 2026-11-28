@@ -13,6 +13,7 @@ App de dibujo y pintura digital open source, escrita en Rust, para Windows y Lin
 - **Transformación**: mover, escalar y rotar el contenido de la capa o de la selección.
 - **Deshacer y rehacer** de todo lo anterior, limitado por memoria y no por número de pasos.
 - **Archivos**: formato propio `.dpaint` (conserva las capas), abrir PNG y JPEG, exportar a PNG y JPEG.
+- **Copias de recuperación** automáticas: si la app se cierra de forma inesperada, al volver a abrirla ofrece recuperar el trabajo.
 - **Lápiz en Windows** (Windows Ink): presión, inclinación, borrador y todos los puntos intermedios que envía la tableta. Probado con una XP-Pen Deco 01 V3.
 - Lienzo con zoom, rotación y desplazamiento; cuentagotas; aviso antes de perder cambios sin guardar.
 

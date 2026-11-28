@@ -2,6 +2,7 @@
 //! undo, files. Independent of the window and of egui's widgets.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context as _;
 use dp_brush::{Dab, StrokeBuilder};
@@ -13,10 +14,14 @@ use dp_render::{CanvasRenderer, Preview, StrokeStyle};
 use dp_ui::{Action, FloodSettings, Frame, PointerInfo, Tool, UiState};
 use glam::{vec2, Affine2, Vec2};
 
+use crate::autosave::{self, Autosave, Recovery};
+
 const DEFAULT_CANVAS_SIDE: u32 = 2048;
 /// Memory the undo history may hold before dropping its oldest steps.
 const HISTORY_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 const IMAGE_EXTENSIONS: [&str; 3] = ["png", "jpg", "jpeg"];
+/// How often a recovery copy is written while there are unsaved changes.
+const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(120);
 
 /// An operation that would lose unsaved changes and so may need the user's
 /// confirmation first.
@@ -144,6 +149,13 @@ pub struct Session {
     dab_scratch: Vec<Dab>,
     composite_dirty: bool,
 
+    autosave: Option<Autosave>,
+    /// Changes not yet in a recovery copy.
+    autosave_pending: bool,
+    /// A recovery copy from an earlier run, offered to the user, with its
+    /// description.
+    recovery: Option<(Recovery, String)>,
+
     /// Operation waiting for the unsaved-changes answer.
     awaiting_confirmation: Option<Guarded>,
     error: Option<String>,
@@ -175,6 +187,9 @@ impl Session {
             transform: None,
             dab_scratch: Vec::new(),
             composite_dirty: true,
+            autosave: None,
+            autosave_pending: false,
+            recovery: None,
             awaiting_confirmation: None,
             error: None,
             exit_requested: false,
@@ -217,7 +232,96 @@ impl Session {
     /// Whether a modal dialog is waiting for an answer, so the canvas and
     /// shortcuts must not react.
     pub fn is_blocked(&self) -> bool {
-        self.awaiting_confirmation.is_some() || self.error.is_some()
+        self.awaiting_confirmation.is_some() || self.error.is_some() || self.recovery.is_some()
+    }
+
+    fn mark_modified(&mut self) {
+        self.modified = true;
+        self.autosave_pending = true;
+    }
+
+    // --- Recovery copies ---------------------------------------------------
+
+    /// Starts keeping recovery copies in `dir` and offers the newest copy
+    /// left there by a run that ended unexpectedly.
+    pub fn enable_autosave(&mut self, dir: &Path) {
+        self.recovery = autosave::pending(dir).into_iter().next().map(|recovery| {
+            let name = recovery
+                .original
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .unwrap_or("Sin título");
+            let minutes = SystemTime::now().duration_since(recovery.saved_at).map_or(0, |d| d.as_secs() / 60);
+            let age = match minutes {
+                0 => "hace menos de un minuto".to_owned(),
+                1..=119 => format!("hace {minutes} min"),
+                120..=2879 => format!("hace {} h", minutes / 60),
+                _ => format!("hace {} días", minutes / 1440),
+            };
+            let description = format!("{name} (guardada {age})");
+            (recovery, description)
+        });
+        self.autosave = Some(Autosave::new(dir, AUTOSAVE_INTERVAL));
+    }
+
+    /// When the event loop should next call [`Session::autosave_tick`].
+    pub fn autosave_due(&self) -> Option<Instant> {
+        let autosave = self.autosave.as_ref()?;
+        self.autosave_pending.then(|| autosave.due_at())
+    }
+
+    /// Writes a recovery copy if one is due. Skipped while the user is in
+    /// the middle of something, so it never interrupts a stroke.
+    pub fn autosave_tick(&mut self) {
+        let busy = self.is_painting() || self.is_transforming() || self.is_blocked();
+        if !self.autosave_pending || busy {
+            return;
+        }
+        if !self.autosave.as_mut().is_some_and(Autosave::ready) {
+            return;
+        }
+        let snapshot = self.snapshot();
+        if let Some(autosave) = &mut self.autosave {
+            autosave.write(snapshot);
+        }
+        self.autosave_pending = false;
+    }
+
+    /// Reads the whole document back from the GPU.
+    fn snapshot(&mut self) -> autosave::Snapshot {
+        let merged = self.renderer.flatten(&self.document);
+        let bounds = self.renderer.bounds();
+        let ids: Vec<LayerId> = self.document.layers().iter().map(|layer| layer.id).collect();
+        let layers = ids.into_iter().map(|id| (id, self.renderer.pixels().read_rect(id, bounds))).collect();
+        autosave::Snapshot { document: self.document.clone(), layers, merged, original: self.path.clone() }
+    }
+
+    /// The open document no longer needs its recovery copy.
+    fn clear_autosave(&mut self) {
+        self.autosave_pending = false;
+        if let Some(autosave) = &mut self.autosave {
+            autosave.clear();
+        }
+    }
+
+    fn recover(&mut self) {
+        let Some((recovery, _)) = self.recovery.take() else { return };
+        let result = self.open_path(&recovery.file);
+        if self.report(result) {
+            // The copy stands in for the document it was made from, and its
+            // changes are still unsaved.
+            self.path = recovery.original.clone();
+            self.mark_modified();
+            recovery.discard();
+            // Until a new copy exists the recovered work is only in memory.
+            if let Some(autosave) = &mut self.autosave {
+                autosave.hurry();
+            }
+        } else {
+            // Keep the copy on disk: it may still be readable by other means.
+            tracing::warn!(file = %recovery.file.display(), "recovery copy could not be opened");
+        }
     }
 
     pub fn window_title(&self) -> String {
@@ -242,6 +346,7 @@ impl Session {
             max_canvas_side,
             pointer,
             transforming: self.transform.is_some(),
+            recovery: self.recovery.as_ref().map(|(_, description)| description.as_str()),
             confirm_unsaved: self.awaiting_confirmation.is_some(),
             error: self.error.as_deref(),
         }
@@ -356,7 +461,7 @@ impl Session {
         if !rect.is_empty() {
             let before = self.renderer.commit_stroke(layer, rect, style);
             self.history.record(Edit::Pixels { layer, snapshot: Snapshot::new(rect, &before) });
-            self.modified = true;
+            self.mark_modified();
         }
         self.composite_dirty = true;
     }
@@ -392,7 +497,7 @@ impl Session {
         }
         self.renderer.pixels().write_rect(layer, rect, &after);
         self.history.record(Edit::Pixels { layer, snapshot: Snapshot::new(rect, &before) });
-        self.modified = true;
+        self.mark_modified();
         self.composite_dirty = true;
         true
     }
@@ -530,7 +635,7 @@ impl Session {
             self.sync_selection();
         }
         self.history.record(Edit::Group(undo));
-        self.modified = true;
+        self.mark_modified();
         self.composite_dirty = true;
     }
 
@@ -695,6 +800,16 @@ impl Session {
                 self.error = None;
                 return;
             }
+            Action::Recover => {
+                self.recover();
+                return;
+            }
+            Action::DiscardRecovery => {
+                if let Some((recovery, _)) = self.recovery.take() {
+                    recovery.discard();
+                }
+                return;
+            }
             Action::UnsavedCancel => {
                 self.awaiting_confirmation = None;
                 return;
@@ -783,6 +898,7 @@ impl Session {
                 false
             }
             Action::ApplyTransform | Action::CancelTransform => false,
+            Action::Recover | Action::DiscardRecovery => false,
             Action::ClearSelected => {
                 // Marks the document modified itself when pixels change.
                 self.clear_selected();
@@ -851,7 +967,7 @@ impl Session {
             }
         };
         if changed {
-            self.modified = true;
+            self.mark_modified();
         }
         self.composite_dirty = true;
     }
@@ -869,6 +985,8 @@ impl Session {
     fn run_guarded(&mut self, guarded: Guarded) {
         let result = match guarded {
             Guarded::Close => {
+                // Closing on purpose: there is nothing to recover next time.
+                self.clear_autosave();
                 self.exit_requested = true;
                 Ok(())
             }
@@ -904,6 +1022,7 @@ impl Session {
         self.history = History::new(HISTORY_BUDGET_BYTES);
         self.path = path;
         self.modified = false;
+        self.clear_autosave();
         self.stroke = None;
         self.selection_drag = None;
         self.transform = None;
@@ -977,6 +1096,7 @@ impl Session {
         if saved {
             self.path = Some(path);
             self.modified = false;
+            self.clear_autosave();
         }
         saved
     }
@@ -1688,5 +1808,107 @@ mod tests {
         session.apply(Action::BeginTransform, CANVAS_AREA);
         assert!(!session.is_transforming());
         assert!(session.error.is_some());
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("drawpaint-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Writes a recovery copy right now and waits for it to be on disk.
+    fn force_autosave(session: &mut Session) {
+        session.autosave.as_mut().unwrap().hurry();
+        session.autosave_tick();
+        session.autosave.as_mut().unwrap().wait();
+    }
+
+    #[test]
+    fn recovery_copy_survives_a_crash() {
+        let Some((_turn, mut session)) = session() else { return };
+        let dir = temp_dir("recovery");
+        session.enable_autosave(&dir);
+        assert!(session.recovery.is_none(), "nothing to recover in an empty folder");
+        let mut ui = UiState::default();
+
+        // Nothing changed, nothing due: no copy is written.
+        session.autosave.as_mut().unwrap().hurry();
+        session.autosave_tick();
+        assert!(session.autosave_due().is_none());
+        assert!(autosave::pending(&dir).is_empty());
+
+        divided_canvas(&mut session, &mut ui);
+        session.apply(Action::AddLayer, CANVAS_AREA);
+        assert!(session.autosave_due().is_some());
+        // Not due yet: the regular interval has not passed.
+        session.autosave_tick();
+        assert!(autosave::pending(&dir).is_empty());
+        force_autosave(&mut session);
+        assert_eq!(autosave::pending(&dir).len(), 1);
+        assert!(session.autosave_due().is_none(), "the copy is up to date");
+        let document = session.document.clone();
+        let image = flat(&mut session);
+
+        // The app "crashes": a new session finds the copy and offers it.
+        let (device, queue) = (session.device.clone(), session.queue.clone());
+        std::mem::forget(session.autosave.take());
+        drop(session);
+        let mut session = Session::new(&device, &queue, dp_render::CANVAS_FORMAT).unwrap();
+        session.enable_autosave(&dir);
+        assert!(session.is_blocked());
+        let frame = session.frame(PointerInfo::default(), 4096);
+        assert!(frame.recovery.is_some_and(|text| text.starts_with("Sin título")));
+
+        session.apply(Action::Recover, CANVAS_AREA);
+        assert!(!session.is_blocked());
+        assert_eq!(session.document, document);
+        assert_eq!(flat(&mut session), image);
+        assert!(session.modified, "recovered work is still unsaved");
+        assert_eq!(session.file_name(), None);
+        assert!(autosave::pending(&dir).is_empty(), "the old copy is gone");
+        // A fresh copy of the recovered work is due at once.
+        session.autosave_tick();
+        session.autosave.as_mut().unwrap().wait();
+        assert_eq!(autosave::pending(&dir).len(), 1);
+
+        // Replacing the document on purpose removes its copy.
+        session.new_document(8, 8).unwrap();
+        assert!(autosave::pending(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_copy_can_be_discarded_and_closing_cleans_up() {
+        let Some((_turn, mut session)) = session() else { return };
+        let dir = temp_dir("discard");
+        session.enable_autosave(&dir);
+        let mut ui = UiState::default();
+        divided_canvas(&mut session, &mut ui);
+        force_autosave(&mut session);
+
+        // A second window opened while the copy exists is offered it too.
+        let mut other = Session::new(&session.device, &session.queue, dp_render::CANVAS_FORMAT).unwrap();
+        other.enable_autosave(&dir);
+        assert!(other.recovery.is_some());
+        other.apply(Action::DiscardRecovery, CANVAS_AREA);
+        assert!(!other.is_blocked());
+        assert!(autosave::pending(&dir).is_empty());
+
+        // Strokes are never interrupted by a copy.
+        session.pointer(&sample(Phase::Down, 5.0, 5.0), PAINT, &mut ui);
+        session.autosave.as_mut().unwrap().hurry();
+        session.autosave_tick();
+        session.autosave.as_mut().unwrap().wait();
+        assert!(autosave::pending(&dir).is_empty());
+        session.pointer(&sample(Phase::Up, 5.0, 5.0), PAINT, &mut ui);
+        force_autosave(&mut session);
+        assert_eq!(autosave::pending(&dir).len(), 1);
+
+        // Closing and discarding the changes is deliberate: no copy remains.
+        session.request_close();
+        session.apply(Action::UnsavedDiscard, CANVAS_AREA);
+        assert!(session.exit_requested());
+        assert!(autosave::pending(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

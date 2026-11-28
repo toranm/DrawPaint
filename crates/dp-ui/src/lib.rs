@@ -114,6 +114,9 @@ pub struct Frame<'a> {
     pub pointer: PointerInfo,
     /// Layer content is lifted and being moved, scaled or rotated.
     pub transforming: bool,
+    /// A recovery copy from a run that ended unexpectedly, described for the
+    /// user, waiting to be recovered or discarded.
+    pub recovery: Option<&'a str>,
     /// Ask whether to save the unsaved changes before they are lost.
     pub confirm_unsaved: bool,
     /// An error to show until dismissed.
@@ -163,6 +166,9 @@ pub enum Action {
     BeginTransform,
     ApplyTransform,
     CancelTransform,
+    /// Answers to the offer of a recovery copy.
+    Recover,
+    DiscardRecovery,
     /// Answers to the unsaved-changes question.
     UnsavedSave,
     UnsavedDiscard,

@@ -14,6 +14,22 @@ pub(crate) fn show(ctx: &egui::Context, state: &mut UiState, frame: &Frame<'_>, 
                 actions.push(Action::DismissError);
             }
         });
+    } else if let Some(recovery) = frame.recovery {
+        Modal::new(Id::unique("recovery")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.heading("Trabajo sin guardar");
+            ui.label("DrawPaint no se cerró correctamente la última vez. Se conserva una copia de:");
+            ui.strong(recovery);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Recuperar").clicked() {
+                    actions.push(Action::Recover);
+                }
+                if ui.button("Descartar").on_hover_text("Borra la copia para siempre.").clicked() {
+                    actions.push(Action::DiscardRecovery);
+                }
+            });
+        });
     } else if frame.confirm_unsaved {
         Modal::new(Id::unique("unsaved")).show(ctx, |ui| {
             ui.heading("Hay cambios sin guardar");

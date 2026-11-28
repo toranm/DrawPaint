@@ -749,6 +749,8 @@ dependencies = [
  "glam",
  "pollster 1.0.3",
  "rfd",
+ "serde",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
  "wgpu",

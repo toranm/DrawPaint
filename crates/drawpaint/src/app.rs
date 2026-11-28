@@ -24,6 +24,7 @@ const ROTATION_PER_WHEEL_LINE: f32 = std::f32::consts::PI / 36.0;
 /// Pixels of touchpad scroll treated as one wheel line.
 const PIXELS_PER_WHEEL_LINE: f32 = 40.0;
 const BRUSH_SIZE_STEP: f32 = 1.15;
+const AUTOSAVE_RETRY: Duration = Duration::from_secs(1);
 
 pub fn run() -> anyhow::Result<()> {
     let event_loop = EventLoop::new().context("create event loop")?;
@@ -122,6 +123,10 @@ impl State {
         // A document or image passed on the command line opens at startup.
         if let Some(path) = std::env::args_os().nth(1) {
             session.open_at_startup(std::path::Path::new(&path));
+        }
+        match crate::autosave::default_dir() {
+            Some(dir) => session.enable_autosave(&dir),
+            None => tracing::warn!("no user data folder found; recovery copies are disabled"),
         }
         let native_pen = NativePen::install(&window);
         tracing::info!(native_pen = native_pen.is_some(), "pointer input ready");
@@ -224,15 +229,23 @@ impl State {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.pointer.poll_native(&mut self.samples);
         self.process_samples();
-        match self.repaint_at {
-            Some(at) if at <= Instant::now() => {
-                self.repaint_at = None;
-                self.window.request_redraw();
-                event_loop.set_control_flow(ControlFlow::Wait);
-            }
-            Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
-            None => event_loop.set_control_flow(ControlFlow::Wait),
+        self.session.autosave_tick();
+
+        if self.repaint_at.is_some_and(|at| at <= Instant::now()) {
+            self.repaint_at = None;
+            self.window.request_redraw();
         }
+        // A recovery copy that is due but had to be skipped (mid-stroke, or
+        // the previous one is still being written) is retried shortly rather
+        // than spinning the loop.
+        let retry = Instant::now() + AUTOSAVE_RETRY;
+        let autosave_at = self.session.autosave_due().map(|due| due.max(retry));
+        // Sleep until whichever comes first: a repaint or a recovery copy.
+        let wake_at = [self.repaint_at, autosave_at].into_iter().flatten().min();
+        event_loop.set_control_flow(match wake_at {
+            Some(at) => ControlFlow::WaitUntil(at),
+            None => ControlFlow::Wait,
+        });
     }
 
     fn shortcut(&mut self, key: &Key, repeat: bool) {
