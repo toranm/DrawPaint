@@ -10,7 +10,8 @@ App de dibujo y pintura digital open source, escrita en Rust, para Windows y Lin
 - **Capas**: crear, duplicar, borrar, fusionar, reordenar, ocultar, renombrar, opacidad, 17 modos de fusión, recorte a la capa inferior y bloqueo de alfa.
 - **Cubo de relleno** con tolerancia, referencia a todas las capas o solo a la activa, y expansión bajo el borde de las líneas.
 - **Selección**: rectángulo, lazo y varita mágica; añadir, quitar, invertir. Pinceles, cubo y borrado respetan la selección.
-- **Transformación**: mover, escalar y rotar el contenido de la capa o de la selección.
+- **Transformación**: mover, escalar, rotar y voltear el contenido de la capa o de la selección.
+- **Copiar, cortar y pegar** dentro de la app; lo pegado llega como capa nueva lista para colocar.
 - **Deshacer y rehacer** de todo lo anterior, limitado por memoria y no por número de pasos.
 - **Archivos**: formato propio `.dpaint` (conserva las capas), abrir PNG y JPEG, exportar a PNG y JPEG.
 - **Copias de recuperación** automáticas: si la app se cierra de forma inesperada, al volver a abrirla ofrece recuperar el trabajo.
@@ -37,6 +38,7 @@ cargo run --release -p drawpaint
 | Seleccionar todo / deseleccionar / invertir | Ctrl+A / Ctrl+D / Ctrl+Mayús+I |
 | Borrar lo seleccionado | Supr |
 | Transformar (aplicar / cancelar) | Ctrl+T (Intro / Esc) |
+| Copiar / cortar / pegar | Ctrl+C / Ctrl+X / Ctrl+V |
 | Tamaño del pincel | `[` y `]` |
 | Deshacer / rehacer | Ctrl+Z / Ctrl+Y |
 | Zoom | Rueda |

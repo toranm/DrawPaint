@@ -277,6 +277,9 @@ impl State {
             (true, false, "0") => Some(Action::FitView),
             (true, false, "1") => Some(Action::ActualSize),
             (true, false, "t") => Some(Action::BeginTransform),
+            (true, false, "c") => Some(Action::Copy),
+            (true, false, "x") => Some(Action::Cut),
+            (true, false, "v") => Some(Action::Paste),
             (true, false, "a") => Some(Action::SelectAll),
             (true, false, "d") => Some(Action::Deselect),
             (true, true, "i") => Some(Action::InvertSelection),
@@ -389,6 +392,16 @@ impl State {
                     .collect();
                 painter.add(egui::Shape::closed_line(corners.clone(), (2.0, egui::Color32::BLACK)));
                 painter.add(egui::Shape::closed_line(corners.clone(), (1.0, egui::Color32::WHITE)));
+                // The rotation handle, joined to the middle of the top edge.
+                if let Some(knob) = self.session.transform_rotate_handle() {
+                    let knob = self.session.view.to_screen(knob) / pixels_per_point;
+                    let knob = egui::pos2(knob.x, knob.y);
+                    let top = corners[0].lerp(corners[1], 0.5);
+                    painter.line_segment([top, knob], (2.0, egui::Color32::BLACK));
+                    painter.line_segment([top, knob], (1.0, egui::Color32::WHITE));
+                    painter.circle_filled(knob, 6.0, egui::Color32::from_rgb(90, 170, 255));
+                    painter.circle_stroke(knob, 6.0, (1.0, egui::Color32::BLACK));
+                }
                 for corner in corners {
                     painter.circle_filled(corner, 5.0, egui::Color32::WHITE);
                     painter.circle_stroke(corner, 5.0, (1.0, egui::Color32::BLACK));

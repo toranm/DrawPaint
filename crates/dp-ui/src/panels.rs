@@ -39,6 +39,12 @@ pub(crate) fn menu_bar(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>
                     actions.push(Action::Redo);
                 }
                 ui.separator();
+                menu_item(ui, actions, "Cortar", "Ctrl+X", Action::Cut);
+                menu_item(ui, actions, "Copiar", "Ctrl+C", Action::Copy);
+                let paste = Button::new("Pegar").shortcut_text("Ctrl+V");
+                if ui.add_enabled(frame.can_paste, paste).clicked() {
+                    actions.push(Action::Paste);
+                }
                 menu_item(ui, actions, "Borrar", "Supr", Action::ClearSelected);
                 let transform = Button::new("Transformar").shortcut_text("Ctrl+T");
                 if ui.add_enabled(!frame.transforming, transform).clicked() {
@@ -102,7 +108,9 @@ pub(crate) fn tool_panel(
             ui.add_space(4.0);
             if frame.transforming {
                 ui.heading("Transformar");
-                ui.weak("Arrastra dentro para mover, una esquina para escalar y fuera para rotar.");
+                ui.weak(
+                    "Arrastra dentro para mover, una esquina para escalar y el tirador superior para rotar.",
+                );
                 ui.weak("Mayús al escalar: ancho y alto por separado.");
                 ui.horizontal(|ui| {
                     if ui.button("Aplicar").on_hover_text("Intro").clicked() {
@@ -110,6 +118,20 @@ pub(crate) fn tool_panel(
                     }
                     if ui.button("Cancelar").on_hover_text("Esc").clicked() {
                         actions.push(Action::CancelTransform);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Girar −90°").clicked() {
+                        actions.push(Action::RotateTransform(-90.0));
+                    }
+                    if ui.button("Girar +90°").clicked() {
+                        actions.push(Action::RotateTransform(90.0));
+                    }
+                    if ui.button("Voltear H").on_hover_text("Refleja de izquierda a derecha").clicked() {
+                        actions.push(Action::FlipTransform { horizontal: true });
+                    }
+                    if ui.button("Voltear V").on_hover_text("Refleja de arriba abajo").clicked() {
+                        actions.push(Action::FlipTransform { horizontal: false });
                     }
                 });
                 ui.separator();
@@ -183,6 +205,7 @@ pub(crate) fn tool_panel(
                 ui.label("B: pincel · E: borrador · G: cubo");
                 ui.label("M: rectángulo · L: lazo · W: varita");
                 ui.label("Ctrl+T: transformar");
+                ui.label("Ctrl+C / Ctrl+X / Ctrl+V: copiar, cortar, pegar");
             });
         });
     });

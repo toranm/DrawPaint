@@ -309,7 +309,8 @@ Hecho (pendiente de prueba con tableta):
 - Capas: 12 modos de fusión más (17 en total), recorte a la capa inferior, bloqueo de alfa, duplicar y fusionar hacia abajo.
 - Cubo de relleno con tolerancia, referencia a todas las capas o a la activa, y expansión de borde.
 - Selección con rectángulo, lazo y varita; añadir y quitar; seleccionar todo, deseleccionar, invertir y borrar. Pinceles y cubo respetan la selección.
-- Transformación (mover, escalar, rotar) de la capa o de la selección.
+- Transformación (mover, escalar, rotar con tirador, girar 90° y voltear) de la capa o de la selección.
+- Copiar, cortar y pegar dentro de la app; lo pegado llega como capa nueva, levantada para colocarla.
 - Formato `.dpaint` versión 2 (propiedades nuevas de capa); la versión 1 se sigue abriendo.
 - Copias de recuperación: cada 2 minutos con cambios sin guardar se escribe una copia en segundo plano; si la app no se cierra bien, al arrancar ofrece recuperarla.
 
@@ -327,6 +328,7 @@ Limitaciones conocidas de lo ya hecho:
 - **Transformación**: interpolación bilineal, sin filtrado al reducir mucho (puede verse dentado); sin transformación libre de esquinas, perspectiva ni malla (fase 4). Al aplicarla se pierde la selección.
 - **Selección**: bordes sin suavizar y sin difuminado, expansión ni contracción; el contorno no está animado. No se guarda en el archivo.
 - **Cubo**: sin cierre de huecos (fase 4).
+- **Portapapeles**: interno de la app; todavía no se comparte con el portapapeles del sistema (no se puede pegar desde otro programa ni hacia él).
 - **Copias de recuperación**: se guardan en `%APPDATA%\DrawPaint\recovery` (Windows) o `~/.local/share/DrawPaint/recovery` (Linux). La lectura de las capas desde la GPU ocurre en el hilo principal (solo la compresión y la escritura van en segundo plano), así que en lienzos grandes puede notarse una pausa breve. Con dos ventanas abiertas a la vez, la segunda ofrece recuperar la copia de la primera.
 - **Compresión del `.dpaint`**: Deflate del propio ZIP en lugar de zstd, y capas completas en lugar de recortadas. El formato lleva número de versión para poder cambiarlo.
 - **Estabilizador**: suavizado exponencial por muestra; Catmull-Rom y el modo "cuerda" quedan para la fase 3.

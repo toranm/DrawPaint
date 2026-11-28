@@ -54,8 +54,18 @@ pub struct PointerContext {
     pub free_scale: bool,
 }
 
-/// Screen distance, in pixels, within which a transform corner is grabbed.
+/// Screen distance, in pixels, within which a transform handle is grabbed.
 const HANDLE_RADIUS: f32 = 14.0;
+/// Screen distance, in pixels, from the box to its rotation handle.
+const ROTATE_HANDLE_DISTANCE: f32 = 32.0;
+
+/// Pixels copied from a layer, with where they came from.
+struct Clipboard {
+    /// Canvas rectangle the pixels were copied from.
+    rect: Rect,
+    /// Premultiplied RGBA8.
+    pixels: Vec<u8>,
+}
 const MIN_TRANSFORM_SCALE: f32 = 0.01;
 
 enum TransformDrag {
@@ -110,6 +120,15 @@ impl Transform {
             .map(|corner| matrix.transform_point2(corner))
     }
 
+    /// The rotation handle: a knob beyond the middle of the box's top edge,
+    /// `distance` canvas pixels away from it.
+    fn rotate_handle(&self, distance: f32) -> Vec2 {
+        let [top_left, top_right, ..] = self.corners();
+        let top = (top_left + top_right) * 0.5;
+        let outward = (top - self.center()).try_normalize().unwrap_or(Vec2::NEG_Y);
+        top + outward * distance
+    }
+
     /// `pos` relative to the centre with the rotation undone.
     fn unrotated(&self, pos: Vec2) -> Vec2 {
         Vec2::from_angle(-self.rotation).rotate(pos - self.center())
@@ -146,6 +165,7 @@ pub struct Session {
     stroke: Option<Stroke>,
     selection_drag: Option<SelectionDrag>,
     transform: Option<Transform>,
+    clipboard: Option<Clipboard>,
     dab_scratch: Vec<Dab>,
     composite_dirty: bool,
 
@@ -185,6 +205,7 @@ impl Session {
             stroke: None,
             selection_drag: None,
             transform: None,
+            clipboard: None,
             dab_scratch: Vec::new(),
             composite_dirty: true,
             autosave: None,
@@ -216,6 +237,13 @@ impl Session {
     /// Corners of the content being transformed, in canvas coordinates.
     pub fn transform_outline(&self) -> Option<[Vec2; 4]> {
         self.transform.as_ref().map(Transform::corners)
+    }
+
+    /// Position of the rotation handle of the content being transformed, in
+    /// canvas coordinates.
+    pub fn transform_rotate_handle(&self) -> Option<Vec2> {
+        let distance = ROTATE_HANDLE_DISTANCE / self.view.zoom;
+        self.transform.as_ref().map(|transform| transform.rotate_handle(distance))
     }
 
     /// Outline of the selection being dragged out, as a closed polygon in
@@ -346,6 +374,7 @@ impl Session {
             max_canvas_side,
             pointer,
             transforming: self.transform.is_some(),
+            can_paste: self.clipboard.is_some(),
             recovery: self.recovery.as_ref().map(|(_, description)| description.as_str()),
             confirm_unsaved: self.awaiting_confirmation.is_some(),
             error: self.error.as_deref(),
@@ -567,7 +596,15 @@ impl Session {
                 let on_corner =
                     transform.corners().iter().any(|corner| corner.distance(pos) <= handle_radius);
                 let inside = local.cmpge(Vec2::ZERO).all() && local.cmple(transform.size).all();
-                transform.drag = Some(if on_corner {
+                let knob = transform.rotate_handle(ROTATE_HANDLE_DISTANCE / zoom);
+                let on_knob = knob.distance(pos) <= HANDLE_RADIUS / zoom;
+                transform.drag = Some(if on_knob {
+                    let offset = pos - transform.center();
+                    TransformDrag::Rotate {
+                        start_angle: offset.to_angle(),
+                        start_rotation: transform.rotation,
+                    }
+                } else if on_corner {
                     TransformDrag::Scale {
                         start: transform.unrotated(pos),
                         start_scale: transform.scale,
@@ -763,6 +800,75 @@ impl Session {
         self.edit_pixels(layer.id, rect, |pixels| area.erase(rect, pixels));
     }
 
+    /// Copies the selected part of the active layer, or all of its paint.
+    /// Returns false, leaving the clipboard alone, if there is nothing there.
+    fn copy_selected(&mut self) -> bool {
+        let bounds = self.renderer.bounds();
+        let mut pixels = self.renderer.pixels().read_rect(self.document.active(), bounds);
+        if let Some(selection) = self.document.selection() {
+            selection.retain(bounds, &mut pixels);
+        }
+        let rect = dp_core::painted_bounds(bounds, &pixels);
+        if rect.is_empty() {
+            return false;
+        }
+        let row_bytes = rect.width as usize * 4;
+        let mut copied = Vec::with_capacity(rect.byte_len());
+        for y in rect.y..rect.y + rect.height {
+            let start = (y as usize * bounds.width as usize + rect.x as usize) * 4;
+            copied.extend_from_slice(&pixels[start..start + row_bytes]);
+        }
+        self.clipboard = Some(Clipboard { rect, pixels: copied });
+        true
+    }
+
+    /// Pastes the clipboard as a new layer above the active one and lifts
+    /// it, ready to be moved into place.
+    fn paste(&mut self) -> bool {
+        let Some(clipboard) = &self.clipboard else { return false };
+        if !self.document.can_add_layer() {
+            return false;
+        }
+        let bounds = self.renderer.bounds();
+        let source = clipboard.rect;
+        // Content goes back where it was copied from; if that is outside
+        // this canvas (copied from another, larger one), it is centred.
+        let fits = source.x + source.width <= bounds.width && source.y + source.height <= bounds.height;
+        let (left, top) = if fits {
+            (i64::from(source.x), i64::from(source.y))
+        } else {
+            (
+                (i64::from(bounds.width) - i64::from(source.width)) / 2,
+                (i64::from(bounds.height) - i64::from(source.height)) / 2,
+            )
+        };
+        let mut pixels = vec![0u8; bounds.byte_len()];
+        for row in 0..i64::from(source.height) {
+            let y = top + row;
+            // Rows and columns that fall outside the canvas are cropped.
+            let (x0, x1) = (left.max(0), (left + i64::from(source.width)).min(i64::from(bounds.width)));
+            if y < 0 || y >= i64::from(bounds.height) || x0 >= x1 {
+                continue;
+            }
+            let from = ((row * i64::from(source.width) + (x0 - left)) * 4) as usize;
+            let to = ((y * i64::from(bounds.width) + x0) * 4) as usize;
+            let len = ((x1 - x0) * 4) as usize;
+            pixels[to..to + len].copy_from_slice(&clipboard.pixels[from..from + len]);
+        }
+
+        let index = self.document.index_of(self.document.active()).map_or(0, |i| i + 1);
+        let layer = self.document.new_layer();
+        let insert = Edit::InsertLayer { index, layer, pixels: Some(Snapshot::new(bounds, &pixels)) };
+        // The old selection would otherwise limit what can be moved.
+        let edit = Edit::Group(vec![insert, Edit::SetSelection(None)]);
+        if !self.history.perform(edit, &mut self.document, self.renderer.pixels()) {
+            return false;
+        }
+        self.sync_selection();
+        self.begin_transform();
+        true
+    }
+
     fn duplicate_layer(&mut self, id: LayerId) -> bool {
         let Some(index) = self.document.index_of(id) else { return false };
         if !self.document.can_add_layer() {
@@ -837,6 +943,21 @@ impl Session {
                 self.cancel_transform();
                 return;
             }
+            // Adjustments to the transform in progress must not end it.
+            Action::RotateTransform(degrees) => {
+                if let Some(transform) = &mut self.transform {
+                    transform.rotation += degrees.to_radians();
+                    self.composite_dirty = true;
+                }
+                return;
+            }
+            Action::FlipTransform { horizontal } => {
+                if let Some(transform) = &mut self.transform {
+                    transform.scale *= if horizontal { vec2(-1.0, 1.0) } else { vec2(1.0, -1.0) };
+                    self.composite_dirty = true;
+                }
+                return;
+            }
             _ => {}
         }
 
@@ -898,6 +1019,18 @@ impl Session {
                 false
             }
             Action::ApplyTransform | Action::CancelTransform => false,
+            Action::RotateTransform(_) | Action::FlipTransform { .. } => false,
+            Action::Copy => {
+                self.copy_selected();
+                false
+            }
+            Action::Cut => {
+                if self.copy_selected() {
+                    self.clear_selected();
+                }
+                false
+            }
+            Action::Paste => self.paste(),
             Action::Recover | Action::DiscardRecovery => false,
             Action::ClearSelected => {
                 // Marks the document modified itself when pixels change.
@@ -1181,6 +1314,8 @@ fn with_default_extension(mut path: PathBuf, extension: &str) -> PathBuf {
 }
 
 #[cfg(test)]
+// Tests set up their tool settings step by step, as a user would.
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use dp_core::BlendMode;
     use dp_input::{DeviceKind, Phase, PointerSample};
@@ -1910,5 +2045,122 @@ mod tests {
         assert!(session.exit_requested());
         assert!(autosave::pending(&dir).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rotation_handle_and_buttons() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        // A wide bar: 10..40 by 10..20.
+        ui.tool = Tool::SelectRect;
+        drag(&mut session, &mut ui, (10.0, 10.0), (40.0, 20.0), Combine::Replace);
+        ui.tool = Tool::Fill;
+        ui.color = [1.0, 0.0, 0.0];
+        ui.flood = FloodSettings { tolerance: 0, all_layers: false, grow: 0 };
+        click(&mut session, &mut ui, 15.0, 15.0);
+        session.apply(Action::Deselect, CANVAS_AREA);
+
+        session.apply(Action::BeginTransform, CANVAS_AREA);
+        // The knob sits above the middle of the top edge.
+        let knob = session.transform_rotate_handle().unwrap();
+        assert!((knob.x - 25.0).abs() < 0.01 && knob.y < 9.0, "{knob:?}");
+        // Dragging it a quarter turn around the centre (25, 15) stands the bar up.
+        let center = vec2(25.0, 15.0);
+        let radius = center.y - knob.y;
+        drag(&mut session, &mut ui, (knob.x, knob.y), (center.x + radius, center.y), Combine::Replace);
+        session.apply(Action::ApplyTransform, CANVAS_AREA);
+        let image = flat(&mut session);
+        assert_eq!(pixel(&image, 25, 3), RED);
+        assert_eq!(pixel(&image, 25, 27), RED);
+        assert_eq!(pixel(&image, 12, 15), WHITE);
+        assert_eq!(pixel(&image, 38, 15), WHITE);
+
+        // The buttons adjust the transform without ending it.
+        session.apply(Action::BeginTransform, CANVAS_AREA);
+        session.apply(Action::RotateTransform(90.0), CANVAS_AREA);
+        assert!(session.is_transforming());
+        session.apply(Action::ApplyTransform, CANVAS_AREA);
+        let image = flat(&mut session);
+        assert_eq!(pixel(&image, 12, 15), RED, "wide again");
+        assert_eq!(pixel(&image, 25, 3), WHITE);
+    }
+
+    #[test]
+    fn flip_mirrors_the_content() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        // Red on the left half of a 20 px wide block, blue on the right.
+        ui.flood = FloodSettings { tolerance: 0, all_layers: false, grow: 0 };
+        for (x, color) in [(10.0, [1.0, 0.0, 0.0]), (20.0, [0.0, 0.0, 1.0])] {
+            ui.tool = Tool::SelectRect;
+            drag(&mut session, &mut ui, (x, 10.0), (x + 10.0, 20.0), Combine::Replace);
+            ui.tool = Tool::Fill;
+            ui.color = color;
+            click(&mut session, &mut ui, x + 5.0, 15.0);
+        }
+        session.apply(Action::Deselect, CANVAS_AREA);
+        assert_eq!((pixel(&flat(&mut session), 14, 15), pixel(&flat(&mut session), 25, 15)), (RED, BLUE));
+
+        session.apply(Action::BeginTransform, CANVAS_AREA);
+        session.apply(Action::FlipTransform { horizontal: true }, CANVAS_AREA);
+        session.apply(Action::ApplyTransform, CANVAS_AREA);
+        let image = flat(&mut session);
+        assert_eq!((pixel(&image, 14, 15), pixel(&image, 25, 15)), (BLUE, RED));
+    }
+
+    #[test]
+    fn copy_cut_and_paste() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        // Nothing painted: nothing to copy, nothing to paste.
+        session.apply(Action::Copy, CANVAS_AREA);
+        session.apply(Action::Paste, CANVAS_AREA);
+        assert_eq!(session.document.layers().len(), 1);
+        assert!(!session.frame(PointerInfo::default(), 4096).can_paste);
+
+        red_square(&mut session, &mut ui);
+        let first = session.document.active();
+        // Copy only the left half of the square.
+        ui.tool = Tool::SelectRect;
+        drag(&mut session, &mut ui, (0.0, 0.0), (15.0, 48.0), Combine::Replace);
+        session.apply(Action::Copy, CANVAS_AREA);
+        assert!(session.frame(PointerInfo::default(), 4096).can_paste);
+
+        // Paste: a new layer on top, lifted so it can be placed.
+        session.apply(Action::Paste, CANVAS_AREA);
+        assert_eq!(session.document.layers().len(), 2);
+        assert_ne!(session.document.active(), first);
+        assert!(session.is_transforming());
+        assert!(session.document.selection().is_none());
+        drag(&mut session, &mut ui, (12.0, 15.0), (42.0, 35.0), Combine::Replace);
+        session.apply(Action::ApplyTransform, CANVAS_AREA);
+        let image = flat(&mut session);
+        assert_eq!(pixel(&image, 42, 35), RED, "the copy, moved");
+        assert_eq!(pixel(&image, 46, 35), WHITE, "only half the square was copied");
+        assert_eq!(pixel(&image, 17, 15), RED, "the original is intact");
+
+        // Pasting again without moving puts the copy where it came from.
+        session.apply(Action::Paste, CANVAS_AREA);
+        session.apply(Action::ApplyTransform, CANVAS_AREA);
+        assert_eq!(session.document.layers().len(), 3);
+        let bounds = session.renderer.bounds();
+        let pasted = session.renderer.pixels().read_rect(session.document.active(), bounds);
+        assert_eq!(pixel(&pasted, 12, 15), RED);
+        assert_eq!(pixel(&pasted, 17, 15), [0, 0, 0, 0]);
+
+        // Cut removes what it copies.
+        session.apply(Action::SelectLayer(first), CANVAS_AREA);
+        session.apply(Action::Cut, CANVAS_AREA);
+        let original = session.renderer.pixels().read_rect(first, bounds);
+        assert!(original.iter().all(|&byte| byte == 0), "the whole layer was cut");
+
+        // In a smaller canvas the content no longer fits where it was, so
+        // it is centred and cropped.
+        session.new_document(8, 8).unwrap();
+        session.apply(Action::Paste, CANVAS_AREA);
+        session.apply(Action::ApplyTransform, CANVAS_AREA);
+        assert_eq!(session.document.layers().len(), 2);
+        let image = session.renderer.flatten(&session.document);
+        assert_eq!(image[..4], RED, "the 10 px square covers the 8 px canvas");
     }
 }

@@ -114,6 +114,8 @@ pub struct Frame<'a> {
     pub pointer: PointerInfo,
     /// Layer content is lifted and being moved, scaled or rotated.
     pub transforming: bool,
+    /// Something has been copied and can be pasted.
+    pub can_paste: bool,
     /// A recovery copy from a run that ended unexpectedly, described for the
     /// user, waiting to be recovered or discarded.
     pub recovery: Option<&'a str>,
@@ -166,6 +168,17 @@ pub enum Action {
     BeginTransform,
     ApplyTransform,
     CancelTransform,
+    /// Turns the content being transformed by this many degrees, clockwise.
+    RotateTransform(f32),
+    /// Mirrors the content being transformed left-to-right or top-to-bottom.
+    FlipTransform {
+        horizontal: bool,
+    },
+    /// Copies the selected part of the active layer, or all of it.
+    Copy,
+    Cut,
+    /// Pastes the copied content as a new layer, ready to be placed.
+    Paste,
     /// Answers to the offer of a recovery copy.
     Recover,
     DiscardRecovery,
