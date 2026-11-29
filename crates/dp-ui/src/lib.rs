@@ -1,0 +1,253 @@
+//! The egui user interface: menus and panels around the canvas.
+//!
+//! This crate only describes widgets and reports what the user asked for as
+//! [`Action`]s; it never touches the GPU or changes the document itself.
+//!
+//! UI strings are Spanish for now. Translations arrive with the i18n work
+//! planned for phase 4.
+
+mod dialogs;
+mod panels;
+
+use dp_brush::BrushParams;
+use dp_core::{Document, LayerId, LayerProps};
+use dp_input::DeviceKind;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tool {
+    #[default]
+    Brush,
+    /// Bucket fill of the area under the pointer.
+    Fill,
+    /// Fades the paint colour to nothing along a dragged line.
+    Gradient,
+    SelectRect,
+    SelectLasso,
+    /// Selects the area of similar colour under the pointer.
+    SelectWand,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 6] =
+        [Tool::Brush, Tool::Fill, Tool::Gradient, Tool::SelectRect, Tool::SelectLasso, Tool::SelectWand];
+
+    pub fn is_selection(self) -> bool {
+        matches!(self, Tool::SelectRect | Tool::SelectLasso | Tool::SelectWand)
+    }
+}
+
+/// Settings shared by the bucket fill and the magic wand.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloodSettings {
+    /// Largest per-channel difference from the clicked colour, 0..=255.
+    pub tolerance: u8,
+    /// Compare colours on the whole picture instead of the active layer.
+    pub all_layers: bool,
+    /// Pixels a fill spreads past its edge, to reach under line art.
+    pub grow: u32,
+}
+
+impl Default for FloodSettings {
+    fn default() -> Self {
+        Self { tolerance: 32, all_layers: true, grow: 1 }
+    }
+}
+
+/// Everything the panels own and can edit directly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiState {
+    pub tool: Tool,
+    pub brush: BrushParams,
+    /// Index into [`dp_brush::presets`] of the preset the brush started from.
+    pub preset: usize,
+    /// Straight sRGB-encoded paint colour.
+    pub color: [f32; 3],
+    pub flood: FloodSettings,
+    /// Gradients spread in circles from the start point instead of along
+    /// the dragged line.
+    pub radial_gradient: bool,
+    /// Size fields of the "new canvas" dialog while it is open.
+    pub new_canvas: Option<[u32; 2]>,
+    /// The gallery of recent drawings is showing.
+    pub gallery_open: bool,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            tool: Tool::default(),
+            brush: dp_brush::presets()[0].params,
+            preset: 0,
+            color: [0.1, 0.1, 0.1],
+            flood: FloodSettings::default(),
+            radial_gradient: false,
+            new_canvas: None,
+            gallery_open: false,
+        }
+    }
+}
+
+impl UiState {
+    /// Switches to the brush tool with the given preset.
+    pub fn select_preset(&mut self, index: usize) {
+        if let Some(preset) = dp_brush::presets().get(index) {
+            self.tool = Tool::Brush;
+            self.preset = index;
+            self.brush = preset.params;
+        }
+    }
+}
+
+/// Diagnostics about the pointer, used to validate tablet support.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PointerInfo {
+    pub native_pen_backend: bool,
+    pub device: Option<DeviceKind>,
+    pub pressure: f32,
+    pub tilt_degrees: [f32; 2],
+    pub samples_per_second: u32,
+}
+
+/// A recently used drawing, for the gallery.
+#[derive(Debug, Clone, Copy)]
+pub struct GalleryItem<'a> {
+    /// File name without its folder.
+    pub name: &'a str,
+    /// Its thumbnail and size in pixels, if it could be read.
+    pub thumbnail: Option<(egui::TextureId, [f32; 2])>,
+}
+
+/// State of the timelapse recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimelapseInfo {
+    pub recording: bool,
+    pub frames: usize,
+}
+
+/// Read-only application state the UI displays this frame.
+pub struct Frame<'a> {
+    pub document: &'a Document,
+    /// File name of the document, if it has been saved.
+    pub file_name: Option<&'a str>,
+    pub modified: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub zoom: f32,
+    pub rotation_degrees: f32,
+    /// Largest canvas side the graphics device supports.
+    pub max_canvas_side: u32,
+    pub pointer: PointerInfo,
+    /// Layer content is lifted and being moved, scaled or rotated.
+    pub transforming: bool,
+    /// Something has been copied and can be pasted.
+    pub can_paste: bool,
+    /// Recently used drawings, most recent first.
+    pub gallery: &'a [GalleryItem<'a>],
+    /// `None` when timelapse recording is unavailable.
+    pub timelapse: Option<TimelapseInfo>,
+    /// A long task running in the background, named for the status bar.
+    pub busy: Option<&'a str>,
+    /// Something that finished well and is worth telling, until dismissed.
+    pub notice: Option<&'a str>,
+    /// A recovery copy from a run that ended unexpectedly, described for the
+    /// user, waiting to be recovered or discarded.
+    pub recovery: Option<&'a str>,
+    /// Ask whether to save the unsaved changes before they are lost.
+    pub confirm_unsaved: bool,
+    /// An error to show until dismissed.
+    pub error: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    New {
+        width: u32,
+        height: u32,
+    },
+    Open,
+    Save,
+    SaveAs,
+    Export,
+    /// Opens the drawing at this position of the gallery.
+    OpenRecent(usize),
+    Undo,
+    Redo,
+    FitView,
+    ActualSize,
+    ResetRotation,
+    AddLayer,
+    /// Adds an empty folder above the active layer.
+    AddFolder,
+    /// Moves a layer into the folder directly above it.
+    MoveIntoFolder(LayerId),
+    /// Moves a layer out of its folder, to just above it.
+    MoveOutOfFolder(LayerId),
+    DuplicateLayer(LayerId),
+    DeleteLayer(LayerId),
+    /// Merges a layer into the one below it.
+    MergeDown(LayerId),
+    /// Moves a layer one step up (towards the top) or down.
+    MoveLayer {
+        id: LayerId,
+        up: bool,
+    },
+    SelectLayer(LayerId),
+    /// `finished` is false while a slider is still being dragged.
+    SetLayerProps {
+        id: LayerId,
+        props: LayerProps,
+        finished: bool,
+    },
+    SelectAll,
+    Deselect,
+    InvertSelection,
+    /// Erases the selected area of the active layer, or the whole layer when
+    /// nothing is selected.
+    ClearSelected,
+    /// Lifts the selected content of the active layer (or all of it) to
+    /// move, scale and rotate it.
+    BeginTransform,
+    ApplyTransform,
+    CancelTransform,
+    /// Turns the content being transformed by this many degrees, clockwise.
+    RotateTransform(f32),
+    /// Mirrors the content being transformed left-to-right or top-to-bottom.
+    FlipTransform {
+        horizontal: bool,
+    },
+    /// Copies the selected part of the active layer, or all of it.
+    Copy,
+    Cut,
+    /// Pastes the copied content as a new layer, ready to be placed.
+    Paste,
+    SetTimelapseRecording(bool),
+    /// Saves the timelapse as an animated GIF.
+    ExportTimelapseGif,
+    /// Copies the timelapse frames into a folder.
+    ExportTimelapseFrames,
+    DismissNotice,
+    /// Answers to the offer of a recovery copy.
+    Recover,
+    DiscardRecovery,
+    /// Answers to the unsaved-changes question.
+    UnsavedSave,
+    UnsavedDiscard,
+    UnsavedCancel,
+    DismissError,
+}
+
+#[derive(Debug)]
+pub struct UiOutput {
+    /// The area left for the canvas, in egui points.
+    pub canvas_rect: egui::Rect,
+    pub actions: Vec<Action>,
+}
+
+pub fn show(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>) -> UiOutput {
+    let mut actions = Vec::new();
+    panels::menu_bar(ui, state, frame, &mut actions);
+    panels::tool_panel(ui, state, frame, &mut actions);
+    panels::layer_panel(ui, frame, &mut actions);
+    dialogs::show(ui.ctx(), state, frame, &mut actions);
+    UiOutput { canvas_rect: ui.available_rect_before_wrap(), actions }
+}

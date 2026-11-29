@@ -1,0 +1,417 @@
+use dp_core::{BlendMode, LayerProps};
+use dp_input::DeviceKind;
+use egui::{Button, Slider};
+
+use crate::{Action, Frame, Tool, UiState};
+
+/// Widest brush offered by the size slider, in canvas pixels.
+const MAX_BRUSH_SIZE: f32 = 500.0;
+const SIDE_PANEL_WIDTH: f32 = 230.0;
+
+/// Adds a menu entry that reports `action` when clicked.
+fn menu_item(ui: &mut egui::Ui, actions: &mut Vec<Action>, label: &str, shortcut: &str, action: Action) {
+    if ui.add(Button::new(label).shortcut_text(shortcut)).clicked() {
+        actions.push(action);
+    }
+}
+
+pub(crate) fn menu_bar(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>, actions: &mut Vec<Action>) {
+    egui::Panel::top("menu_bar").show(ui, |ui| {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("Archivo", |ui| {
+                if ui.add(Button::new("Nuevo…").shortcut_text("Ctrl+N")).clicked() {
+                    let document = frame.document;
+                    state.new_canvas = Some([document.width(), document.height()]);
+                }
+                menu_item(ui, actions, "Abrir…", "Ctrl+O", Action::Open);
+                if ui.add_enabled(!frame.gallery.is_empty(), Button::new("Galería…")).clicked() {
+                    state.gallery_open = true;
+                }
+                ui.separator();
+                menu_item(ui, actions, "Guardar", "Ctrl+S", Action::Save);
+                menu_item(ui, actions, "Guardar como…", "Ctrl+Mayús+S", Action::SaveAs);
+                menu_item(ui, actions, "Exportar imagen…", "Ctrl+E", Action::Export);
+            });
+            ui.menu_button("Editar", |ui| {
+                let undo = Button::new("Deshacer").shortcut_text("Ctrl+Z");
+                if ui.add_enabled(frame.can_undo, undo).clicked() {
+                    actions.push(Action::Undo);
+                }
+                let redo = Button::new("Rehacer").shortcut_text("Ctrl+Y");
+                if ui.add_enabled(frame.can_redo, redo).clicked() {
+                    actions.push(Action::Redo);
+                }
+                ui.separator();
+                menu_item(ui, actions, "Cortar", "Ctrl+X", Action::Cut);
+                menu_item(ui, actions, "Copiar", "Ctrl+C", Action::Copy);
+                let paste = Button::new("Pegar").shortcut_text("Ctrl+V");
+                if ui.add_enabled(frame.can_paste, paste).clicked() {
+                    actions.push(Action::Paste);
+                }
+                menu_item(ui, actions, "Borrar", "Supr", Action::ClearSelected);
+                let transform = Button::new("Transformar").shortcut_text("Ctrl+T");
+                if ui.add_enabled(!frame.transforming, transform).clicked() {
+                    actions.push(Action::BeginTransform);
+                }
+            });
+            ui.menu_button("Selección", |ui| {
+                menu_item(ui, actions, "Seleccionar todo", "Ctrl+A", Action::SelectAll);
+                let selected = frame.document.selection().is_some();
+                let deselect = Button::new("Deseleccionar").shortcut_text("Ctrl+D");
+                if ui.add_enabled(selected, deselect).clicked() {
+                    actions.push(Action::Deselect);
+                }
+                menu_item(ui, actions, "Invertir", "Ctrl+Mayús+I", Action::InvertSelection);
+            });
+            if let Some(timelapse) = frame.timelapse {
+                ui.menu_button("Timelapse", |ui| {
+                    let mut recording = timelapse.recording;
+                    if ui.checkbox(&mut recording, "Grabar").changed() {
+                        actions.push(Action::SetTimelapseRecording(recording));
+                    }
+                    ui.weak(format!("{} fotogramas", timelapse.frames));
+                    ui.separator();
+                    let has_frames = timelapse.frames > 0 && frame.busy.is_none();
+                    if ui.add_enabled(has_frames, Button::new("Exportar GIF…")).clicked() {
+                        actions.push(Action::ExportTimelapseGif);
+                    }
+                    if ui.add_enabled(has_frames, Button::new("Exportar fotogramas…")).clicked() {
+                        actions.push(Action::ExportTimelapseFrames);
+                    }
+                });
+            }
+            ui.menu_button("Ver", |ui| {
+                menu_item(ui, actions, "Ajustar a la ventana", "Ctrl+0", Action::FitView);
+                menu_item(ui, actions, "Tamaño real", "Ctrl+1", Action::ActualSize);
+                menu_item(ui, actions, "Enderezar", "", Action::ResetRotation);
+            });
+            ui.separator();
+            if ui.add_enabled(frame.can_undo, Button::new("Deshacer")).on_hover_text("Ctrl+Z").clicked() {
+                actions.push(Action::Undo);
+            }
+            if ui.add_enabled(frame.can_redo, Button::new("Rehacer")).on_hover_text("Ctrl+Y").clicked() {
+                actions.push(Action::Redo);
+            }
+            ui.separator();
+            let document = frame.document;
+            ui.label(format!(
+                "{}{} · {} × {} px · {:.0} % · {:.0}°",
+                frame.file_name.unwrap_or("Sin título"),
+                if frame.modified { " •" } else { "" },
+                document.width(),
+                document.height(),
+                frame.zoom * 100.0,
+                frame.rotation_degrees
+            ));
+            if let Some(task) = frame.busy {
+                ui.separator();
+                ui.spinner();
+                ui.label(task);
+            }
+        });
+    });
+}
+
+fn tool_name(tool: Tool) -> (&'static str, &'static str) {
+    match tool {
+        Tool::Brush => ("Pincel", "B"),
+        Tool::Fill => ("Cubo", "G"),
+        Tool::Gradient => ("Degradado", "D"),
+        Tool::SelectRect => ("Rectángulo", "M"),
+        Tool::SelectLasso => ("Lazo", "L"),
+        Tool::SelectWand => ("Varita", "W"),
+    }
+}
+
+pub(crate) fn tool_panel(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    frame: &Frame<'_>,
+    actions: &mut Vec<Action>,
+) {
+    egui::Panel::left("tools").resizable(false).default_size(SIDE_PANEL_WIDTH).show(ui, |ui| {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.add_space(4.0);
+            if frame.transforming {
+                ui.heading("Transformar");
+                ui.weak(
+                    "Arrastra dentro para mover, una esquina para escalar y el tirador superior para rotar.",
+                );
+                ui.weak("Mayús al escalar: ancho y alto por separado.");
+                ui.horizontal(|ui| {
+                    if ui.button("Aplicar").on_hover_text("Intro").clicked() {
+                        actions.push(Action::ApplyTransform);
+                    }
+                    if ui.button("Cancelar").on_hover_text("Esc").clicked() {
+                        actions.push(Action::CancelTransform);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Girar −90°").clicked() {
+                        actions.push(Action::RotateTransform(-90.0));
+                    }
+                    if ui.button("Girar +90°").clicked() {
+                        actions.push(Action::RotateTransform(90.0));
+                    }
+                    if ui.button("Voltear H").on_hover_text("Refleja de izquierda a derecha").clicked() {
+                        actions.push(Action::FlipTransform { horizontal: true });
+                    }
+                    if ui.button("Voltear V").on_hover_text("Refleja de arriba abajo").clicked() {
+                        actions.push(Action::FlipTransform { horizontal: false });
+                    }
+                });
+                ui.separator();
+            }
+            ui.heading("Herramienta");
+            ui.horizontal_wrapped(|ui| {
+                for tool in Tool::ALL {
+                    let (name, key) = tool_name(tool);
+                    ui.selectable_value(&mut state.tool, tool, name).on_hover_text(key);
+                }
+            });
+
+            ui.separator();
+            ui.heading("Color");
+            let [r, g, b] = state.color.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+            let mut color = egui::Color32::from_rgb(r, g, b);
+            let alpha = egui::color_picker::Alpha::Opaque;
+            if egui::color_picker::color_picker_color32(ui, &mut color, alpha) {
+                state.color = [color.r(), color.g(), color.b()].map(|c| f32::from(c) / 255.0);
+            }
+
+            ui.separator();
+            match state.tool {
+                Tool::Brush => brush_settings(ui, state),
+                Tool::Fill => {
+                    ui.heading("Cubo");
+                    flood_settings(ui, state);
+                    ui.add(Slider::new(&mut state.flood.grow, 0..=8).suffix(" px").text("Expandir"))
+                        .on_hover_text("Cuánto se extiende el relleno bajo el borde de las líneas.");
+                }
+                Tool::Gradient => {
+                    ui.heading("Degradado");
+                    ui.weak("Arrastra: el color se desvanece desde el inicio hasta el final del trazo.");
+                    ui.radio_value(&mut state.radial_gradient, false, "Lineal");
+                    ui.radio_value(&mut state.radial_gradient, true, "Radial");
+                }
+                Tool::SelectWand => {
+                    ui.heading("Varita");
+                    flood_settings(ui, state);
+                    selection_hint(ui);
+                }
+                Tool::SelectRect | Tool::SelectLasso => {
+                    ui.heading("Selección");
+                    selection_hint(ui);
+                }
+            }
+
+            ui.separator();
+            ui.collapsing("Puntero", |ui| {
+                let pointer = frame.pointer;
+                let device = match pointer.device {
+                    Some(DeviceKind::Pen) => "Lápiz",
+                    Some(DeviceKind::Eraser) => "Borrador",
+                    Some(DeviceKind::Touch) => "Táctil",
+                    Some(DeviceKind::Mouse) => "Ratón",
+                    None => "—",
+                };
+                ui.label(format!("Dispositivo: {device}"));
+                ui.label(format!("Presión: {:.3}", pointer.pressure));
+                ui.label(format!(
+                    "Inclinación: {:.0}°, {:.0}°",
+                    pointer.tilt_degrees[0], pointer.tilt_degrees[1]
+                ));
+                ui.label(format!("Muestras/s: {}", pointer.samples_per_second));
+                ui.label(if pointer.native_pen_backend {
+                    "Lápiz nativo: activo"
+                } else {
+                    "Lápiz nativo: no disponible"
+                });
+            });
+            ui.collapsing("Controles", |ui| {
+                ui.label("Rueda: zoom");
+                ui.label("Mayús + rueda: rotar");
+                ui.label("Botón central o Espacio + arrastrar: mover");
+                ui.label("Alt + clic: tomar color");
+                ui.label("[ y ]: tamaño del pincel");
+                ui.label("B: pincel · E: borrador · G: cubo · D: degradado");
+                ui.label("M: rectángulo · L: lazo · W: varita");
+                ui.label("Ctrl+T: transformar");
+                ui.label("Ctrl+C / Ctrl+X / Ctrl+V: copiar, cortar, pegar");
+            });
+        });
+    });
+}
+
+fn brush_settings(ui: &mut egui::Ui, state: &mut UiState) {
+    ui.heading("Pinceles");
+    ui.horizontal_wrapped(|ui| {
+        for (index, preset) in dp_brush::presets().iter().enumerate() {
+            if ui.selectable_label(state.preset == index, preset.name).clicked() {
+                state.select_preset(index);
+            }
+        }
+    });
+    let brush = &mut state.brush;
+    ui.add(Slider::new(&mut brush.size, 1.0..=MAX_BRUSH_SIZE).logarithmic(true).suffix(" px").text("Tamaño"));
+    ui.add(percent_slider(&mut brush.opacity, "Opacidad"));
+    ui.add(percent_slider(&mut brush.flow, "Flujo"));
+    ui.add(percent_slider(&mut brush.hardness, "Dureza"));
+    ui.add(percent_slider(&mut brush.min_size_ratio, "Tamaño mín."));
+    ui.add(percent_slider(&mut brush.stabilizer, "Estabilizador"));
+    ui.add(Slider::new(&mut brush.pressure_gamma, 0.25..=4.0).logarithmic(true).text("Curva de presión"))
+        .on_hover_text("Menos de 1: responde a un toque ligero. Más de 1: pide más fuerza.");
+    ui.checkbox(&mut brush.pressure_affects_size, "La presión cambia el tamaño");
+    ui.checkbox(&mut brush.pressure_affects_flow, "La presión cambia el flujo");
+    ui.checkbox(&mut brush.erase, "Borrar");
+}
+
+fn flood_settings(ui: &mut egui::Ui, state: &mut UiState) {
+    ui.add(Slider::new(&mut state.flood.tolerance, 0..=255).text("Tolerancia"))
+        .on_hover_text("Cuánto puede diferir un color del pulsado para contar como la misma zona.");
+    ui.checkbox(&mut state.flood.all_layers, "Mirar todas las capas")
+        .on_hover_text("Desactivado, solo se compara el contenido de la capa activa.");
+}
+
+fn selection_hint(ui: &mut egui::Ui) {
+    ui.weak("Mayús: añadir a la selección");
+    ui.weak("Ctrl: quitar de la selección");
+}
+
+pub(crate) fn layer_panel(ui: &mut egui::Ui, frame: &Frame<'_>, actions: &mut Vec<Action>) {
+    let document = frame.document;
+    let active = document.active_layer();
+    let is_folder = active.is_folder();
+    // The layers beside the active one in its folder, bottom to top.
+    let siblings: Vec<&dp_core::Layer> = document.children(active.parent).collect();
+    let position = siblings.iter().position(|layer| layer.id == active.id).unwrap_or(0);
+    let below = position.checked_sub(1).map(|index| siblings[index]);
+    let above = siblings.get(position + 1).copied();
+
+    egui::Panel::right("layers").resizable(false).default_size(SIDE_PANEL_WIDTH).show(ui, |ui| {
+        ui.add_space(4.0);
+        ui.heading("Capas");
+        let mut button = |ui: &mut egui::Ui, enabled: bool, label: &str, hint: &str, action: Action| {
+            if ui.add_enabled(enabled, Button::new(label)).on_hover_text(hint).clicked() {
+                actions.push(action);
+            }
+        };
+        ui.horizontal_wrapped(|ui| {
+            let can_add = document.can_add_layer();
+            button(
+                ui,
+                can_add,
+                "Nueva",
+                "Nueva capa sobre la activa, o dentro de la carpeta activa",
+                Action::AddLayer,
+            );
+            button(ui, can_add, "Carpeta", "Nueva carpeta sobre la capa activa", Action::AddFolder);
+            let duplicate = Action::DuplicateLayer(active.id);
+            button(ui, can_add && !is_folder, "Duplicar", "Copia la capa activa", duplicate);
+            let delete_hint =
+                if is_folder { "Borra la carpeta y todo su contenido" } else { "Borra la capa activa" };
+            button(ui, document.layers().len() > 1, "Borrar", delete_hint, Action::DeleteLayer(active.id));
+            let can_merge = !is_folder && below.is_some_and(|layer| !layer.is_folder());
+            let merge_hint = "Fusiona la capa activa con la de debajo";
+            button(ui, can_merge, "Fusionar", merge_hint, Action::MergeDown(active.id));
+            let up = Action::MoveLayer { id: active.id, up: true };
+            button(ui, above.is_some(), "Subir", "Sube la capa dentro de su carpeta", up);
+            let down = Action::MoveLayer { id: active.id, up: false };
+            button(ui, below.is_some(), "Bajar", "Baja la capa dentro de su carpeta", down);
+            let into = Action::MoveIntoFolder(active.id);
+            let into_hint = "Mete la capa en la carpeta que tiene justo encima";
+            button(ui, above.is_some_and(|layer| layer.is_folder()), "Meter", into_hint, into);
+            let out = Action::MoveOutOfFolder(active.id);
+            button(ui, active.parent.is_some(), "Sacar", "Saca la capa de su carpeta", out);
+        });
+
+        // Properties of the active layer. Each widget reports whether its
+        // change is complete, so a slider drag becomes one undo step.
+        let mut props = active.props.clone();
+        let mut finished = false;
+        egui::ComboBox::from_label("Fusión").selected_text(blend_name(props.blend)).height(400.0).show_ui(
+            ui,
+            |ui| {
+                for mode in BlendMode::ALL {
+                    finished |= ui.selectable_value(&mut props.blend, mode, blend_name(mode)).changed();
+                }
+            },
+        );
+        let opacity = ui.add(percent_slider(&mut props.opacity, "Opacidad"));
+        finished |= opacity.drag_stopped() || opacity.lost_focus();
+        // These two only make sense for layers with pixels of their own.
+        ui.add_enabled_ui(!is_folder, |ui| {
+            finished |= ui
+                .checkbox(&mut props.alpha_lock, "Bloquear alfa")
+                .on_hover_text("Pintar cambia el color, pero no la transparencia de la capa.")
+                .changed();
+            finished |= ui
+                .checkbox(&mut props.clip, "Recortar a la capa inferior")
+                .on_hover_text("La capa solo se ve donde la capa de debajo tiene pintura.")
+                .changed();
+        });
+        let name = ui.add(egui::TextEdit::singleline(&mut props.name).hint_text("Nombre"));
+        finished |= name.lost_focus();
+        if props != active.props || finished {
+            actions.push(Action::SetLayerProps { id: active.id, props, finished });
+        }
+
+        ui.separator();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // The top layer is listed first.
+            for layer in document.layers().iter().rev() {
+                ui.horizontal(|ui| {
+                    // Contents are indented under their folder.
+                    ui.add_space(document.depth(layer.id) as f32 * 14.0);
+                    let mut visible = layer.props.visible;
+                    if ui.checkbox(&mut visible, "").on_hover_text("Visible").changed() {
+                        let props = LayerProps { visible, ..layer.props.clone() };
+                        actions.push(Action::SetLayerProps { id: layer.id, props, finished: true });
+                    }
+                    let marker = if layer.is_folder() {
+                        "▾ "
+                    } else if layer.props.clip {
+                        "↳ "
+                    } else {
+                        ""
+                    };
+                    let lock = if layer.props.alpha_lock && !layer.is_folder() { " (α)" } else { "" };
+                    let label = format!("{marker}{}{lock}", layer.props.name);
+                    let selected = layer.id == active.id;
+                    if ui.selectable_label(selected, label).clicked() && !selected {
+                        actions.push(Action::SelectLayer(layer.id));
+                    }
+                });
+            }
+        });
+    });
+}
+
+fn blend_name(mode: BlendMode) -> &'static str {
+    match mode {
+        BlendMode::Normal => "Normal",
+        BlendMode::Multiply => "Multiplicar",
+        BlendMode::Darken => "Oscurecer",
+        BlendMode::ColorBurn => "Subexponer color",
+        BlendMode::Screen => "Trama",
+        BlendMode::Lighten => "Aclarar",
+        BlendMode::ColorDodge => "Sobreexponer color",
+        BlendMode::Add => "Sumar",
+        BlendMode::Overlay => "Superponer",
+        BlendMode::SoftLight => "Luz suave",
+        BlendMode::HardLight => "Luz fuerte",
+        BlendMode::Difference => "Diferencia",
+        BlendMode::Exclusion => "Exclusión",
+        BlendMode::Hue => "Tono",
+        BlendMode::Saturation => "Saturación",
+        BlendMode::Color => "Color",
+        BlendMode::Luminosity => "Luminosidad",
+    }
+}
+
+fn percent_slider<'a>(value: &'a mut f32, label: &'a str) -> Slider<'a> {
+    Slider::new(value, 0.0..=1.0)
+        .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
+        .custom_parser(|s| s.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0))
+        .text(label)
+}

@@ -1,0 +1,63 @@
+name: Release
+
+# Builds the Windows executable for a version tag (v0.2.0, ...), signs it
+# through SignPath when that is configured, and publishes a GitHub release.
+# See docs/SIGNING.md.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --workspace
+        env:
+          DP_REQUIRE_GPU: "1"
+      - name: Build release
+        run: cargo build --release -p drawpaint
+      - name: Upload unsigned executable
+        id: unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: drawpaint-windows-x64-unsigned
+          path: target/release/drawpaint.exe
+          if-no-files-found: error
+
+      # Skipped until the repository variables below exist.
+      - name: Sign with SignPath
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: SignPath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: Pick the executable to publish
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ -f signed/drawpaint.exe ]; then
+            cp signed/drawpaint.exe dist/drawpaint.exe
+          else
+            echo "::warning::Publishing an unsigned executable: SignPath is not configured."
+            cp target/release/drawpaint.exe dist/drawpaint.exe
+          fi
+          cd dist && 7z a "drawpaint-${GITHUB_REF_NAME}-windows-x64.zip" drawpaint.exe
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true

@@ -188,7 +188,7 @@ struct PointerSample {
 Cada fase termina con una versión ejecutable en Windows y etiquetada.
 
 ### Fase 0 — Cimientos y pruebas de concepto
-- Workspace, CI (fmt, clippy, tests) en `windows-latest` y `ubuntu-latest`, licencia, README, CONTRIBUTING.
+- Workspace, licencia, README, CONTRIBUTING, CI (fmt, clippy, tests); ver 6.1.
 - Ventana winit + wgpu + egui mostrando una textura con mover/zoom/rotar.
 - **Spike R1**: backend WM_POINTER con presión, inclinación, borrador e historial de puntos. Probar con al menos una tableta Wacom/Huion y un dispositivo con pantalla y lápiz.
 - **Spike R2**: medir latencia de presentación (vsync vs. mailbox) y coste de rasterizar dabs grandes.
@@ -249,12 +249,23 @@ Cada fase termina con una versión ejecutable en Windows y etiquetada.
 - CI: `cargo fmt --check`, `clippy -D warnings`, tests, `cargo-deny` (licencias y avisos de seguridad).
 - `unsafe` solo en `dp-input` (FFI de Windows) y revisado.
 
+### 6.1 CI
+
+El repositorio es público, así que la CI usa los runners alojados por GitHub (`windows-latest` y `ubuntu-latest`), que no consumen créditos en repos públicos. En cada push y pull request:
+
+- **Windows**: formato, clippy, tests y compilación en release; el `drawpaint.exe` resultante se publica como artefacto de la ejecución.
+- **Linux**: clippy y tests, con Vulkan por software (`mesa-vulkan-drivers`) para los tests de render.
+
+Los tests de render exigen un adaptador gráfico en CI (`DP_REQUIRE_GPU=1`): WARP en Windows, lavapipe en Linux.
+
+**Runner self-hosted (opcional).** Solo compensa si hace falta una GPU real en CI o si el repo vuelve a ser privado. En ese caso: runner de Windows como servicio bajo un usuario local sin permisos de administrador (idealmente en una VM), aprobación manual de workflows para colaboradores externos, ningún secreto en jobs de PR y nunca `pull_request_target`. En un repo público, un PR de un fork puede ejecutar código arbitrario en la máquina del runner.
+
 ---
 
 ## 7. Distribución
 
 - Windows 10 1809+ y Windows 11, x86_64 (ARM64 más adelante).
-- Releases en GitHub generadas por CI: instalador MSI (`cargo-wix` o `cargo-dist`) y zip portable; después `winget` y Scoop.
+- Releases en GitHub generadas por la CI al empujar una etiqueta: instalador MSI (`cargo-wix` o `cargo-dist`) y zip portable; después `winget` y Scoop.
 - Firma de código: sin certificado al principio (aviso de SmartScreen); evaluar SignPath para proyectos open source.
 - Configuración en `%APPDATA%\DrawPaint`, proyectos en `Documentos\DrawPaint`; modo portable si existe `portable.txt` junto al ejecutable.
 - Linux: AppImage y Flatpak (fase 5).
@@ -278,13 +289,52 @@ Cada fase termina con una versión ejecutable en Windows y etiquetada.
 
 ## 9. Decisiones pendientes
 
-1. **Licencia.** Recomendación: `GPL-3.0-or-later`, que protege la app de forks cerrados (es lo habitual en apps de usuario final como Krita). Alternativa: `MIT OR Apache-2.0`, más permisiva y estándar en bibliotecas Rust. Hay que decidirlo antes del primer commit de código.
+1. ~~Licencia~~ — decidido: `GPL-3.0-or-later`.
 2. **Nombre definitivo.** "DrawPaint" es el nombre de trabajo; conviene comprobar que no choca con marcas existentes.
-3. **Hardware de prueba.** Qué tableta(s) y dispositivos hay disponibles para el spike de entrada.
+3. ~~Hardware de prueba~~ — XP-Pen Deco 01 V3. Sin probar todavía: pantallas con lápiz y otras marcas.
 4. **Idioma del código y la documentación.** Recomendación: código y comentarios en inglés, documentación de usuario en español e inglés.
 
 ---
 
-## 10. Siguiente paso
+## 10. Estado
 
-Ejecutar la Fase 0: crear el workspace con los siete crates, la CI, y la ventana winit + wgpu + egui con un lienzo navegable, seguido del spike de entrada de lápiz en Windows.
+**Fase 0 — cerrada.** Backend de lápiz validado en Windows con una XP-Pen Deco 01 V3 (presión, inclinación, puntos intermedios y precisión). Sin probar todavía: pantallas con lápiz y otras marcas.
+
+**Fase 1 (v0.1) — cerrada.** Probada en Windows con la tableta.
+
+**Fase 2 (v0.2) — implementada.** Probado con tableta en Windows: capas avanzadas, cubo, selección, transformación, copiar/pegar y copias de recuperación. Pendiente de prueba con tableta: lo marcado con (*).
+
+- Capas: 17 modos de fusión, recorte exacto a la capa inferior, bloqueo de alfa, duplicar y fusionar hacia abajo.
+- Carpetas de capas (*): agrupan capas y se muestran como una sola, con opacidad, modo de fusión y visibilidad propios; hasta 4 niveles.
+- Cubo de relleno con tolerancia, referencia a todas las capas o a la activa, y expansión de borde. Degradado lineal y radial (*).
+- Selección con rectángulo, lazo y varita; añadir y quitar; seleccionar todo, deseleccionar, invertir y borrar. Pinceles, cubo y degradado respetan la selección.
+- Transformación (mover, escalar, rotar con tirador, girar 90° y voltear) de la capa o de la selección. Copiar, cortar y pegar.
+- Pinceles de difumino y desenfoque (*).
+- Timelapse (*): un fotograma (máx. 1280 px) cada vez que cambia el dibujo, como mucho cada 2 s y nunca a mitad de trazo; se guarda dentro del `.dpaint`, continúa al reabrirlo y se exporta a GIF o a fotogramas sueltos.
+- Gestos táctiles y rechazo de palma: lógica probada con tests, **sin probar en una pantalla táctil real**.
+- Copias de recuperación cada 2 minutos y recuperación al arrancar tras un cierre inesperado.
+- Galería de inicio (*) con los dibujos recientes y sus miniaturas.
+- Caché de composición: lo que hay debajo de la capa en la que se trabaja se compone una vez por trazo.
+- Formato `.dpaint` versión 3 (carpetas y miniatura); las versiones 1 y 2 se siguen abriendo.
+- Icono de la aplicación. Workflow de release con firma mediante SignPath preparado y **sin estrenar**: ver [SIGNING.md](SIGNING.md).
+
+Siguiente: fase 3 (reglas y simetría, formas, editor de pinceles, filtros, ventana de referencia, paletas, instalador).
+
+Limitaciones conocidas de lo ya hecho:
+
+- **Transformación**: interpolación bilineal, sin filtrado al reducir mucho (puede verse dentado); sin transformación libre de esquinas, perspectiva ni malla (fase 4). Al aplicarla se pierde la selección.
+- **Selección**: bordes sin suavizar y sin difuminado, expansión ni contracción; el contorno no está animado. No se guarda en el archivo.
+- **Cubo**: sin cierre de huecos (fase 4).
+- **Carpetas**: siempre aisladas (sin modo "pasar a través"); no se pueden plegar en la lista, ni arrastrar capas con el ratón: se mueven con los botones. Una carpeta no puede recortarse a la capa inferior ni duplicarse entera.
+- **Difumino**: cada toque del pincel es una pasada de GPU, así que trazos muy rápidos con pinceles de espaciado pequeño pueden cargar equipos modestos. **Desenfoque**: alcance máximo de 8 px por pasada.
+- **Galería**: lista los últimos 24 dibujos abiertos o guardados; no explora carpetas ni permite borrar o renombrar desde ella.
+- **Timelapse**: las copias de recuperación no lo incluyen (tras un cierre inesperado se recupera el dibujo, no su grabación). Los fotogramas de trabajo viven en la carpeta temporal del sistema hasta que se guarda el documento. El GIF se limita a 400 fotogramas de 720 px.
+- **Degradado**: un solo color hacia transparente; sin degradados de varios colores ni vista previa del resultado mientras se arrastra (solo la línea).
+- **Firma de código**: el ejecutable no está firmado, por lo que SmartScreen avisa al abrir una copia descargada con el navegador. El workflow de release con SignPath está escrito pero no se ha ejecutado nunca y falta el alta en SignPath; ver [SIGNING.md](SIGNING.md).
+- **Portapapeles**: interno de la app; todavía no se comparte con el portapapeles del sistema (no se puede pegar desde otro programa ni hacia él).
+- **Copias de recuperación**: se guardan en `%APPDATA%\DrawPaint\recovery` (Windows) o `~/.local/share/DrawPaint/recovery` (Linux). La lectura de las capas desde la GPU ocurre en el hilo principal (solo la compresión y la escritura van en segundo plano), así que en lienzos grandes puede notarse una pausa breve. Con dos ventanas abiertas a la vez, la segunda ofrece recuperar la copia de la primera.
+- **Compresión del `.dpaint`**: Deflate del propio ZIP en lugar de zstd, y capas completas en lugar de recortadas. El formato lleva número de versión para poder cambiarlo.
+- **Estabilizador**: suavizado exponencial por muestra; Catmull-Rom y el modo "cuerda" quedan para la fase 3.
+- **Readback síncrono** al terminar cada trazo, y lectura de la capa completa en el cubo, la varita y la transformación; pasará a asíncrono si se nota con lienzos grandes.
+- **Sin descarga de capas a RAM** ni límite de capas por VRAM todavía: el máximo es fijo (256).
+- **Latencia (spike R2)**: sin medir.

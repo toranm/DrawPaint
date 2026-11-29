@@ -1,0 +1,14 @@
+[package]
+name = "dp-ui"
+description = "egui user interface for DrawPaint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dp-brush.workspace = true
+dp-core.workspace = true
+dp-input.workspace = true
+egui.workspace = true
