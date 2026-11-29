@@ -9,7 +9,7 @@
 mod dialogs;
 mod panels;
 
-use dp_brush::BrushParams;
+use dp_brush::{BrushLibrary, BrushParams};
 use dp_core::{Document, Guides, LayerId, LayerProps, ShapeKind};
 use dp_input::DeviceKind;
 
@@ -72,8 +72,14 @@ impl Default for FloodSettings {
 pub struct UiState {
     pub tool: Tool,
     pub brush: BrushParams,
-    /// Index into [`dp_brush::presets`] of the preset the brush started from.
+    /// The brushes on offer: built-in and the user's own.
+    pub library: BrushLibrary,
+    /// The user's brushes changed and have not been written to disk yet.
+    pub library_dirty: bool,
+    /// Position in the library of the brush the settings started from.
     pub preset: usize,
+    /// Name typed for the brush about to be saved.
+    pub brush_name: String,
     /// Straight sRGB-encoded paint colour.
     pub color: [f32; 3],
     pub flood: FloodSettings,
@@ -92,10 +98,14 @@ pub struct UiState {
 
 impl Default for UiState {
     fn default() -> Self {
+        let library = BrushLibrary::default();
         Self {
             tool: Tool::default(),
-            brush: dp_brush::presets()[0].params,
+            brush: library.presets()[0].params,
+            library,
+            library_dirty: false,
             preset: 0,
+            brush_name: String::new(),
             color: [0.1, 0.1, 0.1],
             flood: FloodSettings::default(),
             radial_gradient: false,
@@ -110,10 +120,28 @@ impl Default for UiState {
 impl UiState {
     /// Switches to the brush tool with the given preset.
     pub fn select_preset(&mut self, index: usize) {
-        if let Some(preset) = dp_brush::presets().get(index) {
+        if let Some(preset) = self.library.presets().get(index) {
             self.tool = Tool::Brush;
             self.preset = index;
             self.brush = preset.params;
+        }
+    }
+
+    /// Saves the current settings as a brush of the user's under
+    /// `brush_name`, and selects it.
+    pub fn save_brush(&mut self) {
+        if let Ok(index) = self.library.add(&self.brush_name, self.brush) {
+            self.preset = index;
+            self.library_dirty = true;
+            self.brush_name.clear();
+        }
+    }
+
+    /// Removes the selected brush if it is one of the user's.
+    pub fn delete_brush(&mut self) {
+        if self.library.remove(self.preset) {
+            self.library_dirty = true;
+            self.preset = self.preset.saturating_sub(1);
         }
     }
 }
@@ -219,6 +247,10 @@ pub enum Action {
         props: LayerProps,
         finished: bool,
     },
+    /// Adds the brushes of a brush file to the library.
+    ImportBrushes,
+    /// Writes the brush at this position of the library to a brush file.
+    ExportBrush(usize),
     /// Changes the rulers and symmetry.
     SetGuides(Guides),
     SelectAll,

@@ -1,3 +1,4 @@
+use dp_brush::{BrushKind, BrushParams, BrushTip, TextureUse};
 use dp_core::{BlendMode, Guides, LayerProps, RulerKind, ShapeKind, SymmetryKind};
 use dp_input::DeviceKind;
 use egui::{Button, Slider};
@@ -5,7 +6,7 @@ use egui::{Button, Slider};
 use crate::{Action, Frame, Tool, UiState};
 
 /// Widest brush offered by the size slider, in canvas pixels.
-const MAX_BRUSH_SIZE: f32 = 500.0;
+const MAX_BRUSH_SIZE: f32 = *BrushParams::SIZE_RANGE.end();
 const SIDE_PANEL_WIDTH: f32 = 230.0;
 
 /// Adds a menu entry that reports `action` when clicked.
@@ -182,7 +183,7 @@ pub(crate) fn tool_panel(
 
             ui.separator();
             match state.tool {
-                Tool::Brush => brush_settings(ui, state),
+                Tool::Brush => brush_settings(ui, state, actions),
                 Tool::Fill => {
                     ui.heading("Cubo");
                     flood_settings(ui, state);
@@ -277,27 +278,153 @@ pub(crate) fn tool_panel(
     });
 }
 
-fn brush_settings(ui: &mut egui::Ui, state: &mut UiState) {
+fn brush_settings(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<Action>) {
     ui.heading("Pinceles");
+    let mut chosen = None;
     ui.horizontal_wrapped(|ui| {
-        for (index, preset) in dp_brush::presets().iter().enumerate() {
-            if ui.selectable_label(state.preset == index, preset.name).clicked() {
-                state.select_preset(index);
+        for (index, preset) in state.library.presets().iter().enumerate() {
+            if ui.selectable_label(state.preset == index, &preset.name).clicked() {
+                chosen = Some(index);
             }
         }
     });
+    if let Some(index) = chosen {
+        state.select_preset(index);
+    }
     let brush = &mut state.brush;
     ui.add(Slider::new(&mut brush.size, 1.0..=MAX_BRUSH_SIZE).logarithmic(true).suffix(" px").text("Tamaño"));
     ui.add(percent_slider(&mut brush.opacity, "Opacidad"));
     ui.add(percent_slider(&mut brush.flow, "Flujo"));
     ui.add(percent_slider(&mut brush.hardness, "Dureza"));
-    ui.add(percent_slider(&mut brush.min_size_ratio, "Tamaño mín."));
     ui.add(percent_slider(&mut brush.stabilizer, "Estabilizador"));
-    ui.add(Slider::new(&mut brush.pressure_gamma, 0.25..=4.0).logarithmic(true).text("Curva de presión"))
-        .on_hover_text("Menos de 1: responde a un toque ligero. Más de 1: pide más fuerza.");
-    ui.checkbox(&mut brush.pressure_affects_size, "La presión cambia el tamaño");
-    ui.checkbox(&mut brush.pressure_affects_flow, "La presión cambia el flujo");
     ui.checkbox(&mut brush.erase, "Borrar");
+    ui.collapsing("Editor de pincel", |ui| brush_editor(ui, state, actions));
+}
+
+fn kind_name(kind: BrushKind) -> &'static str {
+    match kind {
+        BrushKind::Paint => "Pintar",
+        BrushKind::Blur => "Desenfocar",
+        BrushKind::Smudge => "Difuminar",
+    }
+}
+
+/// Name of a brush texture, for the tip and paper lists.
+fn texture_name(id: u64) -> &'static str {
+    dp_brush::builtin_textures().iter().find(|texture| texture.id == id).map_or("—", |t| t.name.as_str())
+}
+
+fn tip_name(tip: BrushTip) -> &'static str {
+    match tip {
+        BrushTip::Round => "Redonda",
+        BrushTip::Square => "Cuadrada",
+        BrushTip::Texture(id) => texture_name(id),
+    }
+}
+
+fn brush_editor(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<Action>) {
+    let textures = dp_brush::builtin_textures();
+    let brush = &mut state.brush;
+    egui::ComboBox::from_label("Efecto").selected_text(kind_name(brush.kind)).show_ui(ui, |ui| {
+        for kind in [BrushKind::Paint, BrushKind::Blur, BrushKind::Smudge] {
+            ui.selectable_value(&mut brush.kind, kind, kind_name(kind));
+        }
+    });
+
+    ui.strong("Punta");
+    // Smudging moves paint under a round tip whatever the shape chosen.
+    ui.add_enabled_ui(brush.kind != BrushKind::Smudge, |ui| {
+        egui::ComboBox::from_label("Forma").selected_text(tip_name(brush.tip)).show_ui(ui, |ui| {
+            let tips =
+                textures.iter().filter(|t| t.used_as == TextureUse::Tip).map(|t| BrushTip::Texture(t.id));
+            for tip in [BrushTip::Round, BrushTip::Square].into_iter().chain(tips) {
+                ui.selectable_value(&mut brush.tip, tip, tip_name(tip));
+            }
+        });
+        ui.add(
+            Slider::new(&mut brush.roundness, BrushParams::ROUNDNESS_RANGE)
+                .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
+                .text("Redondez"),
+        )
+        .on_hover_text(
+            "Alto de la punta respecto a su ancho. Bajo: punta plana, como una pluma caligráfica.",
+        );
+        ui.add(angle_slider(&mut brush.angle, "Ángulo"));
+        ui.checkbox(&mut brush.follow_direction, "Girar con el trazo");
+    });
+    ui.add(
+        Slider::new(&mut brush.spacing, 0.01..=2.0)
+            .logarithmic(true)
+            .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
+            .text("Espaciado"),
+    )
+    .on_hover_text("Distancia entre estampas, respecto al tamaño de la punta.");
+
+    ui.strong("Presión");
+    ui.checkbox(&mut brush.pressure_affects_size, "Cambia el tamaño");
+    ui.add_enabled(brush.pressure_affects_size, percent_slider(&mut brush.min_size_ratio, "Tamaño mín."));
+    ui.checkbox(&mut brush.pressure_affects_flow, "Cambia el flujo");
+    ui.add(Slider::new(&mut brush.pressure_gamma, 0.25..=4.0).logarithmic(true).text("Curva"))
+        .on_hover_text("Menos de 1: responde a un toque ligero. Más de 1: pide más fuerza.");
+
+    ui.strong("Variación");
+    ui.add(percent_slider(&mut brush.angle_jitter, "Giro al azar"));
+    ui.add(percent_slider(&mut brush.size_jitter, "Tamaño al azar"));
+    ui.add(
+        Slider::new(&mut brush.scatter, 0.0..=2.0)
+            .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
+            .text("Dispersión"),
+    )
+    .on_hover_text("Cuánto se apartan las estampas de la línea del trazo.");
+
+    ui.strong("Papel");
+    ui.add_enabled_ui(brush.kind != BrushKind::Smudge, |ui| {
+        let paper_name = |id: u64| if id == 0 { "Liso" } else { texture_name(id) };
+        egui::ComboBox::from_label("Textura").selected_text(paper_name(brush.paper)).show_ui(ui, |ui| {
+            let papers = textures.iter().filter(|t| t.used_as == TextureUse::Paper).map(|t| t.id);
+            for paper in std::iter::once(0).chain(papers) {
+                if ui.selectable_value(&mut brush.paper, paper, paper_name(paper)).clicked()
+                    && paper != 0
+                    && brush.grain == 0.0
+                {
+                    // A paper nobody can see would look like a broken setting.
+                    brush.grain = 0.6;
+                }
+            }
+        });
+        ui.add_enabled(brush.paper != 0, percent_slider(&mut brush.grain, "Grano"));
+        ui.add_enabled(
+            brush.paper != 0,
+            Slider::new(&mut brush.paper_scale, BrushParams::PAPER_SCALE_RANGE)
+                .logarithmic(true)
+                .text("Escala"),
+        );
+    });
+
+    ui.separator();
+    ui.strong("Mis pinceles");
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(&mut state.brush_name).hint_text("Nombre").desired_width(110.0));
+        let named = !state.brush_name.trim().is_empty();
+        if ui.add_enabled(named, Button::new("Guardar")).clicked() {
+            state.save_brush();
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Restablecer").on_hover_text("Vuelve a los ajustes del pincel elegido.").clicked() {
+            state.select_preset(state.preset);
+        }
+        let own = !state.library.is_builtin(state.preset);
+        if ui.add_enabled(own, Button::new("Eliminar")).clicked() {
+            state.delete_brush();
+        }
+        if ui.button("Importar…").clicked() {
+            actions.push(Action::ImportBrushes);
+        }
+        if ui.button("Exportar…").on_hover_text("Guarda el pincel elegido en un archivo.").clicked() {
+            actions.push(Action::ExportBrush(state.preset));
+        }
+    });
 }
 
 fn guide_settings(ui: &mut egui::Ui, tool: Tool, frame: &Frame<'_>, actions: &mut Vec<Action>) {

@@ -1,5 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use dp_brush::{BrushKind, Dab};
+use dp_brush::{BrushKind, BrushTexture, BrushTip, Dab, TEXTURE_SIDE};
 use dp_core::Rect;
 
 use crate::pixels::LayerTexture;
@@ -25,6 +25,49 @@ pub struct StrokeStyle {
     pub alpha_lock: bool,
     /// Diameter of the brush, which sets how far the blur brush reaches.
     pub size: f32,
+    pub tip: BrushTip,
+    /// Id of the texture used as paper, or 0 for none.
+    pub paper: u64,
+    /// How strongly the paper shows through the paint.
+    pub grain: f32,
+    /// Size of the paper pattern; 1 shows it pixel for pixel.
+    pub paper_scale: f32,
+}
+
+impl StrokeStyle {
+    /// A plain round brush that paints `color`.
+    pub const fn plain(color: [f32; 3], size: f32) -> Self {
+        Self {
+            kind: BrushKind::Paint,
+            color,
+            opacity: 1.0,
+            erase: false,
+            alpha_lock: false,
+            size,
+            tip: BrushTip::Round,
+            paper: 0,
+            grain: 0.0,
+            paper_scale: 1.0,
+        }
+    }
+}
+
+/// Values of `BrushUniform::tip` that are not texture layers.
+const TIP_ROUND: i32 = -1;
+const TIP_SQUARE: i32 = -2;
+const NO_PAPER: i32 = -1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BrushUniform {
+    canvas_size: [f32; 2],
+    /// A layer of the texture array, or one of the `TIP_` constants.
+    tip: i32,
+    /// A layer of the texture array, or `NO_PAPER`.
+    paper: i32,
+    grain: f32,
+    paper_scale: f32,
+    _padding: [f32; 2],
 }
 
 #[repr(C)]
@@ -36,6 +79,8 @@ struct Instance {
     flow: f32,
     /// Movement since the previous dab; only the smudge brush uses it.
     step: [f32; 2],
+    angle: f32,
+    roundness: f32,
 }
 
 #[repr(C)]
@@ -77,6 +122,9 @@ pub(crate) struct StrokeLayer {
     scratch: Option<(wgpu::Texture, wgpu::TextureView)>,
     dab_pipeline: wgpu::RenderPipeline,
     dab_bind_group: wgpu::BindGroup,
+    brush: wgpu::Buffer,
+    /// Layer of the texture array holding each brush texture, by its id.
+    texture_layers: Vec<(u64, i32)>,
     smudge_pipeline: wgpu::RenderPipeline,
     smudge_canvas: wgpu::Buffer,
     sampler: wgpu::Sampler,
@@ -110,7 +158,8 @@ impl StrokeLayer {
             array_stride: size_of::<Instance>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![
-                0 => Float32x2, 1 => Float32, 2 => Float32, 3 => Float32, 4 => Float32x2
+                0 => Float32x2, 1 => Float32, 2 => Float32, 3 => Float32, 4 => Float32x2,
+                5 => Float32, 6 => Float32
             ],
         };
         let dab_pipeline = |label, source, format, blend| {
@@ -157,14 +206,10 @@ impl StrokeLayer {
             COVERAGE_FORMAT,
             Some(wgpu::BlendState { color: accumulate, alpha: accumulate }),
         );
-        // A vec2<f32> uniform is padded to 16 bytes on some backends.
-        let canvas_size = uniform_buffer(device, "dab canvas size", 16);
-        queue.write_buffer(&canvas_size, 0, bytemuck::cast_slice(&[size.0 as f32, size.1 as f32, 0.0, 0.0]));
-        let dab_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("dabs"),
-            layout: &paint.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: canvas_size.as_entire_binding() }],
-        });
+        let brush = uniform_buffer(device, "brush", size_of::<BrushUniform>() as u64);
+        let textures = dp_brush::builtin_textures();
+        let dab_bind_group = Self::dab_bind_group(device, queue, &paint, &brush, textures);
+        let texture_layers = textures.iter().zip(0..).map(|(texture, layer)| (texture.id, layer)).collect();
 
         Self {
             size,
@@ -174,6 +219,8 @@ impl StrokeLayer {
             scratch: None,
             dab_pipeline: paint,
             dab_bind_group,
+            brush,
+            texture_layers,
             smudge_pipeline: dab_pipeline("smudge", include_str!("shaders/smudge.wgsl"), CANVAS_FORMAT, None),
             smudge_canvas: uniform_buffer(device, "smudge canvas", size_of::<CanvasUniform>() as u64),
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
@@ -195,6 +242,83 @@ impl StrokeLayer {
             last_center: Vec::new(),
             fresh: true,
         }
+    }
+
+    /// Uploads the brush textures, with their smaller versions for small
+    /// brushes, and binds them for the dab shader.
+    fn dab_bind_group(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipeline: &wgpu::RenderPipeline,
+        brush: &wgpu::Buffer,
+        textures: &[BrushTexture],
+    ) -> wgpu::BindGroup {
+        let side = TEXTURE_SIDE as u32;
+        let mip_level_count = side.ilog2() + 1;
+        let array = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("brush textures"),
+            size: wgpu::Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: textures.len().max(1) as u32,
+            },
+            mip_level_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        for (layer, texture) in textures.iter().enumerate() {
+            let mut pixels = texture.pixels.clone();
+            let mut level_side = side;
+            for mip_level in 0..mip_level_count {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &array,
+                        mip_level,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &pixels,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(level_side),
+                        rows_per_image: None,
+                    },
+                    extent(level_side, level_side),
+                );
+                pixels = halved(&pixels, level_side as usize);
+                level_side /= 2;
+            }
+        }
+        let view = array.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        // Paper repeats across the canvas.
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("brush textures"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("dabs"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: brush.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        })
+    }
+
+    fn texture_layer(&self, id: u64) -> Option<i32> {
+        self.texture_layers.iter().find(|(known, _)| *known == id).map(|(_, layer)| *layer)
     }
 
     fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
@@ -226,6 +350,8 @@ impl StrokeLayer {
                 hardness: dab.hardness,
                 flow: dab.flow,
                 step: [center[0] - last[0], center[1] - last[1]],
+                angle: dab.angle,
+                roundness: dab.roundness,
             });
         }
     }
@@ -281,6 +407,21 @@ impl StrokeLayer {
         fresh: bool,
     ) {
         let load = if fresh { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
+        // A texture this program does not have falls back to a round tip
+        // on plain paper.
+        let brush = BrushUniform {
+            canvas_size: [self.size.0 as f32, self.size.1 as f32],
+            tip: match style.tip {
+                BrushTip::Round => TIP_ROUND,
+                BrushTip::Square => TIP_SQUARE,
+                BrushTip::Texture(id) => self.texture_layer(id).unwrap_or(TIP_ROUND),
+            },
+            paper: self.texture_layer(style.paper).filter(|_| style.grain > 0.0).unwrap_or(NO_PAPER),
+            grain: style.grain.clamp(0.0, 1.0),
+            paper_scale: style.paper_scale.max(0.01),
+            _padding: [0.0; 2],
+        };
+        queue.write_buffer(&self.brush, 0, bytemuck::bytes_of(&brush));
         {
             let mut pass = color_pass(encoder, "dabs", &self.coverage, load);
             if !self.pending.is_empty() {
@@ -418,4 +559,17 @@ impl StrokeLayer {
             extent(rect.width, rect.height),
         );
     }
+}
+
+/// Halves a square greyscale image by averaging each 2 × 2 block.
+fn halved(pixels: &[u8], side: usize) -> Vec<u8> {
+    let half = side / 2;
+    let mut out = Vec::with_capacity(half * half);
+    for y in 0..half {
+        for x in 0..half {
+            let at = |dx: usize, dy: usize| u32::from(pixels[(y * 2 + dy) * side + x * 2 + dx]);
+            out.push(((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8);
+        }
+    }
+    out
 }

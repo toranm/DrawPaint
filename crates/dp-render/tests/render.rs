@@ -6,14 +6,7 @@ use dp_render::{CanvasRenderer, StrokeStyle, CANVAS_FORMAT};
 use glam::vec2;
 
 const SIZE: u32 = 256;
-const BLUE: StrokeStyle = StrokeStyle {
-    kind: BrushKind::Paint,
-    color: [0.0, 0.0, 1.0],
-    opacity: 1.0,
-    erase: false,
-    alpha_lock: false,
-    size: 40.0,
-};
+const BLUE: StrokeStyle = StrokeStyle::plain([0.0, 0.0, 1.0], 40.0);
 
 /// Returns `None` when the machine has no usable graphics adapter.
 ///
@@ -500,7 +493,7 @@ fn layers_below_a_stroke_are_composited_once_and_reused() {
         renderer.queue_dabs(dabs);
         renderer.flatten_with(document, Some((middle, dp_render::Preview::Stroke(BLUE))))
     };
-    let dab = |x: f32| Dab { center: vec2(x, 128.0), radius: 20.0, flow: 1.0, hardness: 1.0 };
+    let dab = |x: f32| Dab::round(vec2(x, 128.0), 20.0, 1.0, 1.0);
     renderer.begin_stroke();
     let first = frame(&mut renderer, &document, &[dab(60.0)]);
     assert_eq!(pixel(&first, 60, 128), [0, 0, 255, 255]);
@@ -626,7 +619,7 @@ fn layers_clip_to_folders_and_strokes_show_inside_them() {
 
     // A stroke on the layer two folders deep shows while it is being
     // drawn, and the clipped layer follows the folder's new shape.
-    let dab = Dab { center: vec2(200.0, 128.0), radius: 20.0, flow: 1.0, hardness: 1.0 };
+    let dab = Dab::round(vec2(200.0, 128.0), 20.0, 1.0, 1.0);
     renderer.begin_stroke();
     renderer.queue_dabs(&[dab]);
     let preview = renderer.flatten_with(&document, Some((shape, dp_render::Preview::Stroke(BLUE))));
@@ -651,12 +644,8 @@ fn straight_stroke(
     let dabs: Vec<Dab> = (0..=steps)
         .map(|i| {
             let t = i as f32 / steps as f32;
-            Dab {
-                center: vec2(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t),
-                radius: style.size * 0.5,
-                flow: 0.6,
-                hardness: 0.5,
-            }
+            let center = vec2(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+            Dab::round(center, style.size * 0.5, 0.6, 0.5)
         })
         .collect();
     renderer.begin_stroke();
@@ -728,4 +717,75 @@ fn smudge_brush_drags_paint_along_the_stroke() {
     let after = renderer.pixels().read_rect(layer, full());
     assert_eq!(pixel(&after, 140, 20), pixel(&before, 140, 20));
     assert_eq!(pixel(&after, 140, 20), [0, 0, 0, 0]);
+}
+
+/// Commits one hard dab with the given shape and returns the layer.
+fn stamp(renderer: &mut CanvasRenderer, layer: LayerId, dab: Dab, style: StrokeStyle) -> Vec<u8> {
+    renderer.begin_stroke();
+    renderer.queue_dabs(&[dab]);
+    renderer.commit_stroke(layer, full(), style);
+    renderer.pixels().read_rect(layer, full())
+}
+
+#[test]
+fn tip_shape_roundness_and_angle() {
+    let Some((_turn, document, mut renderer)) = setup() else { return };
+    let layer = document.active();
+    let dab = Dab::round(vec2(128.0, 128.0), 40.0, 1.0, 1.0);
+    let painted = |pixels: &[u8], x: u32, y: u32| pixel(pixels, x, y)[3] == 255;
+    let empty = |pixels: &[u8], x: u32, y: u32| pixel(pixels, x, y)[3] == 0;
+    let clear = |renderer: &mut CanvasRenderer| {
+        renderer.pixels().write_rect(layer, full(), &solid([0, 0, 0, 0]));
+    };
+
+    // Round: the corner of its box stays empty. Square: it is filled.
+    let round = stamp(&mut renderer, layer, dab, BLUE);
+    assert!(painted(&round, 128, 95) && empty(&round, 160, 96));
+    clear(&mut renderer);
+    let square = stamp(&mut renderer, layer, dab, StrokeStyle { tip: dp_brush::BrushTip::Square, ..BLUE });
+    assert!(painted(&square, 160, 96) && painted(&square, 96, 160) && empty(&square, 172, 128));
+    save("tip_square.png", &square);
+
+    // Flattened: wide as before, a quarter as tall.
+    clear(&mut renderer);
+    let flat = stamp(&mut renderer, layer, Dab { roundness: 0.25, ..dab }, BLUE);
+    assert!(painted(&flat, 160, 128) && painted(&flat, 128, 135) && empty(&flat, 128, 142));
+    // Turned a quarter: tall instead of wide.
+    clear(&mut renderer);
+    let turned = Dab { roundness: 0.25, angle: std::f32::consts::FRAC_PI_2, ..dab };
+    let upright = stamp(&mut renderer, layer, turned, BLUE);
+    assert!(painted(&upright, 128, 160) && painted(&upright, 135, 128) && empty(&upright, 142, 128));
+    save("tip_flat_turned.png", &upright);
+}
+
+#[test]
+fn textured_tips_and_paper_break_up_the_paint() {
+    let Some((_turn, document, mut renderer)) = setup() else { return };
+    let layer = document.active();
+    let dab = Dab::round(vec2(128.0, 128.0), 100.0, 1.0, 1.0);
+    let coverage = |pixels: &[u8]| pixels.chunks_exact(4).map(|p| u64::from(p[3])).sum::<u64>();
+    let solid_cover = coverage(&stamp(&mut renderer, layer, dab, BLUE));
+
+    for texture in dp_brush::builtin_textures() {
+        renderer.pixels().write_rect(layer, full(), &solid([0, 0, 0, 0]));
+        let (style, what) = match texture.used_as {
+            dp_brush::TextureUse::Tip => {
+                (StrokeStyle { tip: dp_brush::BrushTip::Texture(texture.id), ..BLUE }, "tip")
+            }
+            dp_brush::TextureUse::Paper => (StrokeStyle { paper: texture.id, grain: 1.0, ..BLUE }, "paper"),
+        };
+        let pixels = stamp(&mut renderer, layer, dab, style);
+        save(&format!("texture_{}.png", texture.id), &pixels);
+        let cover = coverage(&pixels);
+        // Some paint, clearly less than the solid disc, and nothing outside it.
+        assert!(cover > solid_cover / 20 && cover < solid_cover * 9 / 10, "{what} {}: {cover}", texture.name);
+        assert_eq!(pixel(&pixels, 10, 10)[3], 0);
+        let alphas: std::collections::HashSet<u8> = pixels.chunks_exact(4).map(|p| p[3]).collect();
+        assert!(alphas.len() > 20, "{what} {} has texture", texture.name);
+    }
+
+    // Paper with no grain, or an unknown texture, paints like a plain brush.
+    renderer.pixels().write_rect(layer, full(), &solid([0, 0, 0, 0]));
+    let plain = StrokeStyle { paper: 101, grain: 0.0, tip: dp_brush::BrushTip::Texture(424242), ..BLUE };
+    assert_eq!(coverage(&stamp(&mut renderer, layer, dab, plain)), solid_cover);
 }

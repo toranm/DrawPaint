@@ -677,6 +677,8 @@ name = "dp-brush"
 version = "0.2.0"
 dependencies = [
  "glam",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -94,6 +94,8 @@ struct State {
 
     session: Session,
     ui: UiState,
+    /// Where the user's brushes are kept between runs.
+    brushes_file: Option<std::path::PathBuf>,
     gallery: Vec<GalleryEntry>,
     /// Canvas area in physical pixels, from the last UI pass.
     canvas_rect: egui::Rect,
@@ -143,8 +145,12 @@ impl State {
         if let Some(path) = &opened {
             session.open_at_startup(std::path::Path::new(path));
         }
-        let ui =
+        let mut ui =
             UiState { gallery_open: opened.is_none() && !session.recent().is_empty(), ..Default::default() };
+        let brushes_file = crate::autosave::data_dir().map(|dir| dir.join("brushes.json"));
+        if let Some(file) = &brushes_file {
+            crate::brushes::load(&mut ui.library, file);
+        }
         match crate::autosave::default_dir() {
             Some(dir) => session.enable_autosave(&dir),
             None => tracing::warn!("no user data folder found; recovery copies are disabled"),
@@ -162,6 +168,7 @@ impl State {
             egui_renderer,
             session,
             ui,
+            brushes_file,
             gallery: Vec::new(),
             canvas_rect: egui::Rect::NOTHING,
             title: String::new(),
@@ -344,7 +351,6 @@ impl State {
         if let Some(action) = action {
             self.session.apply(action, self.canvas_rect);
         } else if !ctrl {
-            let presets = dp_brush::presets();
             match text.as_str() {
                 "[" => self.ui.brush.size = (self.ui.brush.size / BRUSH_SIZE_STEP).max(1.0),
                 "]" => self.ui.brush.size = (self.ui.brush.size * BRUSH_SIZE_STEP).min(500.0),
@@ -356,7 +362,8 @@ impl State {
                 "l" if !repeat => self.ui.tool = Tool::SelectLasso,
                 "w" if !repeat => self.ui.tool = Tool::SelectWand,
                 "e" if !repeat => {
-                    if let Some(eraser) = presets.iter().position(|p| p.params.erase) {
+                    let eraser = self.ui.library.presets().iter().position(|p| p.params.erase);
+                    if let Some(eraser) = eraser {
                         self.ui.select_preset(eraser);
                     }
                 }
@@ -405,6 +412,39 @@ impl State {
         self.samples.clear();
         // The pointer readout and brush outline change with every sample.
         self.window.request_redraw();
+    }
+
+    fn import_brushes(&mut self) {
+        let dialog = rfd::FileDialog::new().add_filter("Pinceles de DrawPaint", &[crate::brushes::EXTENSION]);
+        let Some(path) = dialog.pick_file() else { return };
+        let imported = crate::brushes::import(&mut self.ui.library, &path);
+        if let Some(Some(index)) = self.session.report_outcome(imported) {
+            self.ui.select_preset(index);
+            self.ui.library_dirty = true;
+        }
+    }
+
+    fn export_brush(&mut self, index: usize) {
+        let Some(preset) = self.ui.library.presets().get(index) else { return };
+        let dialog = rfd::FileDialog::new()
+            .add_filter("Pinceles de DrawPaint", &[crate::brushes::EXTENSION])
+            .set_file_name(format!("{}.{}", preset.name, crate::brushes::EXTENSION));
+        let Some(mut path) = dialog.save_file() else { return };
+        if path.extension().is_none() {
+            path.set_extension(crate::brushes::EXTENSION);
+        }
+        let exported = crate::brushes::export(&self.ui.library, index, &path);
+        self.session.report_outcome(exported);
+    }
+
+    /// Writes the user's brushes to disk when they have changed.
+    fn store_brushes(&mut self) {
+        if !std::mem::take(&mut self.ui.library_dirty) {
+            return;
+        }
+        let Some(file) = &self.brushes_file else { return };
+        let stored = crate::brushes::store(&self.ui.library, file);
+        self.session.report_outcome(stored);
     }
 
     /// Keeps the gallery entries in step with the list of recent drawings,
@@ -539,9 +579,14 @@ impl State {
         if let Some(output) = ui_output {
             self.canvas_rect = output.canvas_rect * pixels_per_point;
             for action in output.actions {
-                self.session.apply(action, self.canvas_rect);
+                match action {
+                    dp_ui::Action::ImportBrushes => self.import_brushes(),
+                    dp_ui::Action::ExportBrush(index) => self.export_brush(index),
+                    action => self.session.apply(action, self.canvas_rect),
+                }
             }
         }
+        self.store_brushes();
         self.session.fit_if_pending(self.canvas_rect);
         let title = self.session.window_title();
         if title != self.title {

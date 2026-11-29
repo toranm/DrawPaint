@@ -3,6 +3,7 @@
 
 mod app;
 mod autosave;
+mod brushes;
 mod gestures;
 mod gpu;
 mod pointer;

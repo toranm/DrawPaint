@@ -723,6 +723,12 @@ impl Session {
         }
     }
 
+    /// Shows the outcome of something done outside the session, as an
+    /// error dialog if it failed.
+    pub fn report_outcome<T>(&mut self, result: anyhow::Result<T>) -> Option<T> {
+        self.report(result)
+    }
+
     /// The window's close button was pressed.
     pub fn request_close(&mut self) {
         self.guarded(Guarded::Close);
@@ -950,6 +956,10 @@ impl Session {
             erase: ui.brush.erase || erasing,
             alpha_lock: layer.props.alpha_lock,
             size: ui.brush.size,
+            tip: ui.brush.tip,
+            paper: ui.brush.paper,
+            grain: ui.brush.grain,
+            paper_scale: ui.brush.paper_scale,
         };
         // A ruler, like a shape, is followed exactly: smoothing would pull
         // the stroke off it.
@@ -1013,7 +1023,11 @@ impl Session {
         self.renderer.queue_dabs(&self.dab_scratch);
         for (index, copy) in copies.iter().enumerate() {
             self.copy_scratch.clear();
-            let moved = |dab: &Dab| Dab { center: copy.transform_point2(dab.center), ..*dab };
+            let moved = |dab: &Dab| Dab {
+                center: copy.transform_point2(dab.center),
+                angle: copy.transform_vector2(Vec2::from_angle(dab.angle)).to_angle(),
+                ..*dab
+            };
             self.copy_scratch.extend(self.dab_scratch.iter().map(moved));
             rect = self.copy_scratch.iter().fold(rect, cover);
             self.renderer.queue_dabs_on_track(index + 1, &self.copy_scratch);
@@ -1692,6 +1706,9 @@ impl Session {
             Action::DismissError | Action::UnsavedCancel | Action::UnsavedDiscard | Action::UnsavedSave => {
                 false
             }
+            // The brush library belongs to the application, which handles
+            // these before they get here.
+            Action::ImportBrushes | Action::ExportBrush(_) => false,
         };
         if changed {
             self.mark_modified();
