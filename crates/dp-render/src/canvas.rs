@@ -2,7 +2,7 @@ use dp_brush::Dab;
 use dp_core::{Document, Layer, LayerId, Mask, PixelStore, Rect};
 use glam::{Affine2, Vec2};
 
-use crate::compositor::{ClipMask, CompositeLayer, LayerCompositor};
+use crate::compositor::{Blend, Group, LayerCompositor};
 use crate::floating::FloatingLayer;
 use crate::pixels::LayerPixels;
 use crate::present::CanvasPresenter;
@@ -39,6 +39,8 @@ pub struct CanvasRenderer {
     selection_texture: wgpu::Texture,
     selection: wgpu::TextureView,
     has_selection: bool,
+    /// The layer whose "everything below" composite is currently stored.
+    below_kept_for: Option<LayerId>,
 }
 
 impl CanvasRenderer {
@@ -80,6 +82,7 @@ impl CanvasRenderer {
             selection_texture,
             selection,
             has_selection: false,
+            below_kept_for: None,
         };
         renderer.set_selection(document.selection().map(|mask| mask.as_ref()));
         renderer
@@ -202,8 +205,8 @@ impl CanvasRenderer {
             }
         }
         let painted = preview.map(|(id, _)| id);
-        // The view to show for a layer: its pixels, or the stroke preview
-        // while it is being painted on.
+        // The view to show for a layer: its pixels, or the preview while it
+        // is being worked on.
         let view_of = |id: LayerId| -> Option<&wgpu::TextureView> {
             if painted == Some(id) {
                 Some(self.stroke.preview())
@@ -211,28 +214,49 @@ impl CanvasRenderer {
                 Some(&self.pixels.get(id)?.view)
             }
         };
+        let blend_of = |layer: &Layer| -> Option<Blend<'_>> {
+            Some(Blend { view: view_of(layer.id)?, opacity: layer.props.opacity, mode: layer.props.blend })
+        };
         let shown = |layer: &Layer| layer.props.visible && layer.props.opacity > 0.0;
-        let layers: Vec<CompositeLayer<'_>> = document
-            .layers()
-            .iter()
-            .filter(|layer| shown(layer))
-            .filter_map(|layer| {
-                let clip = match document.clip_base(layer.id).filter(|_| layer.props.clip) {
-                    // A clipped layer disappears together with its base.
-                    Some(base) if !shown(base) => return None,
-                    Some(base) => Some(ClipMask { view: view_of(base.id)?, opacity: base.props.opacity }),
-                    // Nothing below to clip to: the layer shows normally.
-                    None => None,
-                };
-                Some(CompositeLayer {
-                    view: view_of(layer.id)?,
-                    opacity: layer.props.opacity,
-                    blend: layer.props.blend,
-                    clip,
-                })
-            })
-            .collect();
-        self.compositor.composite(&self.device, &self.queue, encoder, document.background, &layers);
+
+        // Each unclipped layer forms a group with the clipped layers
+        // directly above it. A hidden base hides its whole group.
+        let mut groups: Vec<Group<'_>> = Vec::new();
+        let mut base_shown = false;
+        // Index in `groups` of the group that contains the layer being
+        // worked on.
+        let mut working_group = None;
+        for (index, layer) in document.layers().iter().enumerate() {
+            // A clipped bottom layer has nothing to clip to and stands alone.
+            let clipped = layer.props.clip && index > 0;
+            if !clipped {
+                base_shown = shown(layer);
+                if let Some(base) = blend_of(layer).filter(|_| base_shown) {
+                    groups.push(Group { base, clipped: Vec::new() });
+                }
+            } else if base_shown && shown(layer) {
+                if let (Some(group), Some(blend)) = (groups.last_mut(), blend_of(layer)) {
+                    group.clipped.push(blend);
+                }
+            }
+            if painted == Some(layer.id) && base_shown {
+                working_group = groups.len().checked_sub(1);
+            }
+        }
+
+        // While one layer is being worked on nothing below its group can
+        // change, so that part is composited once and kept.
+        let kept_valid = painted.is_some() && self.below_kept_for == painted;
+        self.below_kept_for = painted.filter(|_| working_group.is_some());
+        self.compositor.composite(
+            &self.device,
+            &self.queue,
+            encoder,
+            document.background,
+            &groups,
+            working_group,
+            kept_valid,
+        );
     }
 
     /// The pixels `below` would hold after merging `above` down into it:
@@ -241,16 +265,20 @@ impl CanvasRenderer {
     /// a stroke is in progress.
     pub fn merged_pixels(&mut self, below: LayerId, above: &Layer) -> Option<Vec<u8>> {
         let (below, top) = (self.pixels.get(below)?, self.pixels.get(above.id)?);
-        let layer = CompositeLayer {
-            view: &top.view,
-            opacity: above.props.opacity,
-            blend: above.props.blend,
-            clip: above.props.clip.then_some(ClipMask { view: &below.view, opacity: 1.0 }),
-        };
+        let layer = Blend { view: &top.view, opacity: above.props.opacity, mode: above.props.blend };
         let mut encoder = self.device.create_command_encoder(&Default::default());
         // The stroke preview is free between strokes and has the right size.
         let target = self.stroke.preview();
-        self.compositor.blend_into(&self.device, &self.queue, &mut encoder, target, &below.view, &layer, 0);
+        self.compositor.begin_frame();
+        self.compositor.blend_into(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            target,
+            &below.view,
+            layer,
+            above.props.clip,
+        );
         self.queue.submit([encoder.finish()]);
         Some(read_rgba8(&self.device, &self.queue, self.stroke.preview_texture(), self.bounds()))
     }
@@ -273,8 +301,13 @@ impl CanvasRenderer {
 
     /// Composites `document` and reads the whole flattened image back.
     pub fn flatten(&mut self, document: &Document) -> Vec<u8> {
+        self.flatten_with(document, None)
+    }
+
+    /// Like [`CanvasRenderer::flatten`], with work in progress shown in place.
+    pub fn flatten_with(&mut self, document: &Document, preview: Option<(LayerId, Preview)>) -> Vec<u8> {
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.composite(&mut encoder, document, None);
+        self.composite(&mut encoder, document, preview);
         self.queue.submit([encoder.finish()]);
         self.read_composite(self.bounds())
     }

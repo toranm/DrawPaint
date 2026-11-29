@@ -1,7 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 use dp_core::BlendMode;
 
-use crate::util::{color_pass, create_texture, fullscreen_pipeline, uniform_buffer};
+use crate::util::{color_pass, create_texture, extent, fullscreen_pipeline, uniform_buffer};
 use crate::CANVAS_FORMAT;
 
 #[repr(C)]
@@ -9,8 +9,8 @@ use crate::CANVAS_FORMAT;
 struct Params {
     opacity: f32,
     mode: u32,
-    clip: u32,
-    clip_opacity: f32,
+    atop: u32,
+    _padding: u32,
 }
 
 /// The mode numbers `layer_blend.wgsl` switches on.
@@ -36,30 +36,38 @@ fn shader_mode(blend: BlendMode) -> u32 {
     }
 }
 
-/// The layer a clipped layer is confined to.
-pub(crate) struct ClipMask<'a> {
+/// How one layer is blended over what is below it.
+#[derive(Clone, Copy)]
+pub(crate) struct Blend<'a> {
     pub view: &'a wgpu::TextureView,
     pub opacity: f32,
+    pub mode: BlendMode,
 }
 
-/// One layer to composite, bottom first.
-pub(crate) struct CompositeLayer<'a> {
-    pub view: &'a wgpu::TextureView,
-    pub opacity: f32,
-    pub blend: BlendMode,
-    pub clip: Option<ClipMask<'a>>,
+/// A layer together with the layers clipped to it, bottom first. The
+/// clipped layers are painted onto the base, confined to its paint, and the
+/// result is then blended as one with the base's opacity and mode.
+pub(crate) struct Group<'a> {
+    pub base: Blend<'a>,
+    pub clipped: Vec<Blend<'a>>,
 }
 
 /// Flattens the layer stack into one texture.
 ///
 /// Blend modes need to read what is below, which a render target cannot do
 /// with itself, so layers are accumulated back and forth between two
-/// textures.
+/// textures; clipping groups are built the same way in a second pair.
 pub(crate) struct LayerCompositor {
+    size: (u32, u32),
     targets: [(wgpu::Texture, wgpu::TextureView); 2],
+    group_targets: [(wgpu::Texture, wgpu::TextureView); 2],
+    /// The composite of the layers below the one being worked on, kept
+    /// between frames so they are not blended again for every frame.
+    below: (wgpu::Texture, wgpu::TextureView),
     pipeline: wgpu::RenderPipeline,
-    /// One uniform buffer per layer position, grown on demand.
+    /// One uniform buffer per blend pass of a frame, grown on demand.
     params: Vec<wgpu::Buffer>,
+    next_slot: usize,
     /// Which target holds the latest result.
     result: usize,
 }
@@ -68,10 +76,14 @@ impl LayerCompositor {
     pub fn new(device: &wgpu::Device, size: (u32, u32)) -> Self {
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC;
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST;
         let target = |label| create_texture(device, label, size, CANVAS_FORMAT, usage);
         Self {
+            size,
             targets: [target("composite a"), target("composite b")],
+            group_targets: [target("clip group a"), target("clip group b")],
+            below: target("composite below"),
             pipeline: fullscreen_pipeline(
                 device,
                 "layer blend",
@@ -79,6 +91,7 @@ impl LayerCompositor {
                 CANVAS_FORMAT,
             ),
             params: Vec::new(),
+            next_slot: 0,
             result: 0,
         }
     }
@@ -95,9 +108,8 @@ impl LayerCompositor {
         &self.targets[self.result].0
     }
 
-    /// Writes `layer` blended over `backdrop` into `target`. `slot` picks
-    /// the uniform buffer, which must not be shared by two passes of one
-    /// command encoder.
+    /// Writes `layer` blended over `backdrop` into `target`. With `atop`
+    /// the layer is confined to the backdrop's paint.
     #[allow(clippy::too_many_arguments)]
     pub fn blend_into(
         &mut self,
@@ -106,22 +118,24 @@ impl LayerCompositor {
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         backdrop: &wgpu::TextureView,
-        layer: &CompositeLayer<'_>,
-        slot: usize,
+        layer: Blend<'_>,
+        atop: bool,
     ) {
+        // Every pass recorded in one encoder needs its own uniform buffer:
+        // the writes all land before any of the passes run.
+        let slot = self.next_slot;
+        self.next_slot += 1;
         while self.params.len() <= slot {
             self.params.push(uniform_buffer(device, "layer blend", size_of::<Params>() as u64));
         }
         let params = &self.params[slot];
         let uniform = Params {
             opacity: layer.opacity.clamp(0.0, 1.0),
-            mode: shader_mode(layer.blend),
-            clip: layer.clip.is_some().into(),
-            clip_opacity: layer.clip.as_ref().map_or(1.0, |clip| clip.opacity.clamp(0.0, 1.0)),
+            mode: shader_mode(layer.mode),
+            atop: atop.into(),
+            _padding: 0,
         };
         queue.write_buffer(params, 0, bytemuck::bytes_of(&uniform));
-        // Unclipped layers still need something bound in the mask slot.
-        let mask = layer.clip.as_ref().map_or(layer.view, |clip| clip.view);
         let texture = |binding, view| wgpu::BindGroupEntry {
             binding,
             resource: wgpu::BindingResource::TextureView(view),
@@ -133,7 +147,6 @@ impl LayerCompositor {
                 texture(0, backdrop),
                 texture(1, layer.view),
                 wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
-                texture(3, mask),
             ],
         });
         let mut pass = color_pass(encoder, "layer blend", target, wgpu::LoadOp::Load);
@@ -142,29 +155,90 @@ impl LayerCompositor {
         pass.draw(0..3, 0..1);
     }
 
-    /// Composites `layers` over an opaque `background`.
+    /// Starts a new batch of blend passes; call once per command encoder.
+    pub fn begin_frame(&mut self) {
+        self.next_slot = 0;
+    }
+
+    /// Composites `groups` over an opaque `background`.
+    ///
+    /// `kept` says how many of the bottom groups are the same as in the
+    /// previous call that also named a count: their composite is reused
+    /// when `kept_valid`, and stored for the next call otherwise.
+    #[allow(clippy::too_many_arguments)]
     pub fn composite(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         background: [f32; 3],
-        layers: &[CompositeLayer<'_>],
+        groups: &[Group<'_>],
+        kept: Option<usize>,
+        kept_valid: bool,
     ) {
-        let [r, g, b] = background.map(f64::from);
+        self.begin_frame();
+        let full = extent(self.size.0, self.size.1);
         let mut current = 0;
-        drop(color_pass(
-            encoder,
-            "composite background",
-            &self.targets[current].1,
-            wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
-        ));
-        for (slot, layer) in layers.iter().enumerate() {
-            let next = 1 - current;
-            let (target, backdrop) = (self.targets[next].1.clone(), self.targets[current].1.clone());
-            self.blend_into(device, queue, encoder, &target, &backdrop, layer, slot);
-            current = next;
+        let split = kept.map_or(0, |count| count.min(groups.len()));
+        if kept.is_some() && kept_valid {
+            encoder.copy_texture_to_texture(
+                self.below.0.as_image_copy(),
+                self.targets[current].0.as_image_copy(),
+                full,
+            );
+        } else {
+            let [r, g, b] = background.map(f64::from);
+            drop(color_pass(
+                encoder,
+                "composite background",
+                &self.targets[current].1,
+                wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
+            ));
+            for group in &groups[..split] {
+                current = self.blend_group(device, queue, encoder, group, current);
+            }
+            if kept.is_some() {
+                encoder.copy_texture_to_texture(
+                    self.targets[current].0.as_image_copy(),
+                    self.below.0.as_image_copy(),
+                    full,
+                );
+            }
+        }
+        for group in &groups[split..] {
+            current = self.blend_group(device, queue, encoder, group, current);
         }
         self.result = current;
+    }
+
+    /// Blends one group over `targets[current]` and returns the index of
+    /// the target now holding the result.
+    fn blend_group(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        group: &Group<'_>,
+        current: usize,
+    ) -> usize {
+        // Paint the clipped layers onto the base, one after another.
+        let mut built: Option<usize> = None;
+        for clipped in &group.clipped {
+            let next = built.map_or(0, |index| 1 - index);
+            let backdrop = match built {
+                Some(index) => self.group_targets[index].1.clone(),
+                None => group.base.view.clone(),
+            };
+            let target = self.group_targets[next].1.clone();
+            self.blend_into(device, queue, encoder, &target, &backdrop, *clipped, true);
+            built = Some(next);
+        }
+        let group_view = built.map(|index| self.group_targets[index].1.clone());
+        let layer = Blend { view: group_view.as_ref().unwrap_or(group.base.view), ..group.base };
+
+        let next = 1 - current;
+        let (target, backdrop) = (self.targets[next].1.clone(), self.targets[current].1.clone());
+        self.blend_into(device, queue, encoder, &target, &backdrop, layer, false);
+        next
     }
 }

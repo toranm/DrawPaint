@@ -5,9 +5,11 @@
 struct Params {
     opacity: f32,
     mode: u32,
-    // Non-zero when the layer is clipped to `clip_mask`'s alpha.
-    clip: u32,
-    clip_opacity: f32,
+    // Non-zero when the layer is clipped to what is below it: it only
+    // changes colour where the backdrop already has paint, and never the
+    // backdrop's transparency.
+    atop: u32,
+    _padding: u32,
 }
 
 const MODE_MULTIPLY: u32 = 1u;
@@ -30,7 +32,6 @@ const MODE_LUMINOSITY: u32 = 16u;
 @group(0) @binding(0) var backdrop: texture_2d<f32>;
 @group(0) @binding(1) var layer: texture_2d<f32>;
 @group(0) @binding(2) var<uniform> params: Params;
-@group(0) @binding(3) var clip_mask: texture_2d<f32>;
 
 fn straight(color: vec4<f32>) -> vec3<f32> {
     if color.a <= 0.0 {
@@ -130,14 +131,13 @@ fn blend(below: vec3<f32>, above: vec3<f32>, mode: u32) -> vec3<f32> {
 fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(position.xy);
     let below = textureLoad(backdrop, pixel, 0);
-    var strength = params.opacity;
-    if params.clip != 0u {
-        strength *= textureLoad(clip_mask, pixel, 0).a * params.clip_opacity;
-    }
-    let above = textureLoad(layer, pixel, 0) * strength;
+    let above = textureLoad(layer, pixel, 0) * params.opacity;
     let mixed = blend(straight(below), straight(above), params.mode);
-    // Where only one of the two has coverage it shows unchanged; the blend
-    // function applies where both do.
-    let rgb = above.rgb * (1.0 - below.a) + mixed * (above.a * below.a) + below.rgb * (1.0 - above.a);
-    return vec4(rgb, above.a + below.a * (1.0 - above.a));
+    // The blend function applies where both have coverage.
+    let both = mixed * (above.a * below.a) + below.rgb * (1.0 - above.a);
+    if params.atop != 0u {
+        return vec4(both, below.a);
+    }
+    // Where only the layer has coverage it shows unchanged.
+    return vec4(above.rgb * (1.0 - below.a) + both, above.a + below.a * (1.0 - above.a));
 }

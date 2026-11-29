@@ -327,13 +327,11 @@ fn clipped_layer_shows_only_over_its_base() {
     assert_eq!(pixel(&flat, 10, 10), red);
     assert_eq!(pixel(&flat, 200, 10), white, "clipped away where the base is empty");
 
-    // The clipped layer fades with its base. Known approximation: it is
-    // blended at the base's opacity over the already faded base, so some of
-    // the base shows through; an exact clipping group would give
-    // (255, 127, 127). To be fixed together with layer folders.
+    // The clipped layer fades together with its base, as one group: the
+    // red still fully covers the blue inside it.
     set(&mut document, base, &|props| props.opacity = 0.5);
     let flat = renderer.flatten(&document);
-    assert!(close(pixel(&flat, 10, 10), [191, 64, 128, 255]), "{:?}", pixel(&flat, 10, 10));
+    assert!(close(pixel(&flat, 10, 10), [255, 127, 127, 255]), "{:?}", pixel(&flat, 10, 10));
     set(&mut document, base, &|props| props.visible = false);
     let flat = renderer.flatten(&document);
     assert_eq!(pixel(&flat, 10, 10), white);
@@ -439,4 +437,82 @@ fn merging_down_matches_the_composite() {
     history.undo(&mut document, renderer.pixels());
     assert_eq!(document.layers().len(), 2);
     assert_eq!(renderer.flatten(&document), expected);
+}
+
+#[test]
+fn clipping_groups_stack_and_blend_as_one() {
+    let Some((_turn, mut document, mut renderer)) = setup() else { return };
+    let mut history = History::new(usize::MAX);
+    let bottom = document.active();
+    let base = add_layer(&mut document, &mut renderer, &mut history);
+    let shade = add_layer(&mut document, &mut renderer, &mut history);
+    let light = add_layer(&mut document, &mut renderer, &mut history);
+    // An opaque orange floor; a grey base on the left half; two layers
+    // clipped to the base: a multiply shade and a translucent white light.
+    renderer.pixels().write_rect(bottom, full(), &solid([204, 102, 51, 255]));
+    fill_rect(&mut renderer, base, Rect::new(0, 0, SIZE / 2, SIZE), [128, 128, 128, 255]);
+    renderer.pixels().write_rect(shade, full(), &solid([128, 128, 255, 255]));
+    renderer.pixels().write_rect(light, full(), &solid([128, 128, 128, 128]));
+    let mut set = |document: &mut Document, id: LayerId, change: &dyn Fn(&mut LayerProps)| {
+        let mut props = document.layer(id).unwrap().props.clone();
+        change(&mut props);
+        assert!(history.perform_props(id, props, document));
+        history.close_props();
+    };
+    set(&mut document, shade, &|props| {
+        props.clip = true;
+        props.blend = BlendMode::Multiply;
+    });
+    set(&mut document, light, &|props| props.clip = true);
+
+    let flat = renderer.flatten(&document);
+    // Inside the base: grey x (0.5, 0.5, 1) = (64, 64, 128), then half
+    // white over it = (160, 160, 192).
+    assert!(close(pixel(&flat, 10, 10), [160, 160, 192, 255]), "{:?}", pixel(&flat, 10, 10));
+    // Outside the base neither clipped layer shows: only the floor.
+    assert_eq!(pixel(&flat, 200, 10), [204, 102, 51, 255]);
+
+    // The base's own mode applies to the finished group.
+    set(&mut document, base, &|props| props.blend = BlendMode::Multiply);
+    let flat = renderer.flatten(&document);
+    // (160, 160, 192) x floor (0.8, 0.4, 0.2) = (128, 64, 38).
+    assert!(close(pixel(&flat, 10, 10), [128, 64, 38, 255]), "{:?}", pixel(&flat, 10, 10));
+}
+
+#[test]
+fn layers_below_a_stroke_are_composited_once_and_reused() {
+    let Some((_turn, mut document, mut renderer)) = setup() else { return };
+    let mut history = History::new(usize::MAX);
+    let bottom = document.active();
+    let middle = add_layer(&mut document, &mut renderer, &mut history);
+    let top = add_layer(&mut document, &mut renderer, &mut history);
+    renderer.pixels().write_rect(bottom, full(), &solid([0, 255, 0, 255]));
+    fill_rect(&mut renderer, top, Rect::new(0, 0, SIZE, 20), [255, 0, 0, 255]);
+
+    // Two frames of the same stroke on the middle layer.
+    let frame = |renderer: &mut CanvasRenderer, document: &Document, dabs: &[Dab]| {
+        renderer.queue_dabs(dabs);
+        renderer.flatten_with(document, Some((middle, dp_render::Preview::Stroke(BLUE))))
+    };
+    let dab = |x: f32| Dab { center: vec2(x, 128.0), radius: 20.0, flow: 1.0, hardness: 1.0 };
+    renderer.begin_stroke();
+    let first = frame(&mut renderer, &document, &[dab(60.0)]);
+    assert_eq!(pixel(&first, 60, 128), [0, 0, 255, 255]);
+    assert_eq!(pixel(&first, 150, 128), [0, 255, 0, 255], "the layer below shows");
+    assert_eq!(pixel(&first, 60, 10), [255, 0, 0, 255], "the layer above shows");
+    let second = frame(&mut renderer, &document, &[dab(150.0)]);
+    assert_eq!(pixel(&second, 60, 128), [0, 0, 255, 255]);
+    assert_eq!(pixel(&second, 150, 128), [0, 0, 255, 255]);
+    assert_eq!(pixel(&second, 200, 128), [0, 255, 0, 255]);
+
+    // Once the stroke is over, a change below it shows at once: what was
+    // kept for the stroke is not reused by mistake.
+    renderer.commit_stroke(middle, full(), BLUE);
+    renderer.pixels().write_rect(bottom, full(), &solid([255, 255, 0, 255]));
+    let after = renderer.flatten(&document);
+    assert_eq!(pixel(&after, 200, 128), [255, 255, 0, 255]);
+    // And a new stroke on the same layer builds on the new picture.
+    renderer.begin_stroke();
+    let third = frame(&mut renderer, &document, &[dab(60.0)]);
+    assert_eq!(pixel(&third, 200, 128), [255, 255, 0, 255]);
 }
