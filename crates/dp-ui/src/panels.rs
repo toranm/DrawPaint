@@ -113,6 +113,7 @@ fn tool_name(tool: Tool) -> (&'static str, &'static str) {
     match tool {
         Tool::Brush => ("Pincel", "B"),
         Tool::Fill => ("Cubo", "G"),
+        Tool::Gradient => ("Degradado", "D"),
         Tool::SelectRect => ("Rectángulo", "M"),
         Tool::SelectLasso => ("Lazo", "L"),
         Tool::SelectWand => ("Varita", "W"),
@@ -184,6 +185,12 @@ pub(crate) fn tool_panel(
                     ui.add(Slider::new(&mut state.flood.grow, 0..=8).suffix(" px").text("Expandir"))
                         .on_hover_text("Cuánto se extiende el relleno bajo el borde de las líneas.");
                 }
+                Tool::Gradient => {
+                    ui.heading("Degradado");
+                    ui.weak("Arrastra: el color se desvanece desde el inicio hasta el final del trazo.");
+                    ui.radio_value(&mut state.radial_gradient, false, "Lineal");
+                    ui.radio_value(&mut state.radial_gradient, true, "Radial");
+                }
                 Tool::SelectWand => {
                     ui.heading("Varita");
                     flood_settings(ui, state);
@@ -224,7 +231,7 @@ pub(crate) fn tool_panel(
                 ui.label("Botón central o Espacio + arrastrar: mover");
                 ui.label("Alt + clic: tomar color");
                 ui.label("[ y ]: tamaño del pincel");
-                ui.label("B: pincel · E: borrador · G: cubo");
+                ui.label("B: pincel · E: borrador · G: cubo · D: degradado");
                 ui.label("M: rectángulo · L: lazo · W: varita");
                 ui.label("Ctrl+T: transformar");
                 ui.label("Ctrl+C / Ctrl+X / Ctrl+V: copiar, cortar, pegar");

@@ -14,8 +14,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
+use crate::gestures::Gesture;
 use crate::gpu::Gpu;
-use crate::pointer::PointerInput;
+use crate::pointer::{PointerInput, TouchAction};
 use crate::session::{Combine, PointerContext, Session};
 
 const WORKSPACE_BACKGROUND: wgpu::Color = wgpu::Color { r: 0.16, g: 0.16, b: 0.17, a: 1.0 };
@@ -224,7 +225,12 @@ impl State {
                     self.window.request_redraw();
                 }
             }
-            WindowEvent::Touch(touch) => self.pointer.touch(&touch, &mut self.samples),
+            WindowEvent::Touch(touch) => {
+                let action = self.pointer.touch(&touch, &mut self.samples);
+                if let Some(action) = action.filter(|_| !self.session.is_blocked()) {
+                    self.touch_action(action);
+                }
+            }
             _ => {}
         }
         self.process_samples();
@@ -250,6 +256,28 @@ impl State {
             Some(at) => ControlFlow::WaitUntil(at),
             None => ControlFlow::Wait,
         });
+    }
+
+    fn touch_action(&mut self, action: TouchAction) {
+        use dp_ui::Action;
+        match action {
+            TouchAction::CancelStroke => self.session.cancel_stroke(),
+            TouchAction::Gesture(Gesture::View { from, to, zoom, rotation }) => {
+                // The canvas follows the point between the two fingers.
+                let view = &mut self.session.view;
+                view.pan(to - from);
+                view.zoom_about(to, zoom);
+                view.rotate_about(to, rotation);
+            }
+            TouchAction::Gesture(Gesture::Tap { fingers: 2 }) => {
+                self.session.apply(Action::Undo, self.canvas_rect);
+            }
+            TouchAction::Gesture(Gesture::Tap { fingers: 3 }) => {
+                self.session.apply(Action::Redo, self.canvas_rect);
+            }
+            TouchAction::Gesture(Gesture::Tap { .. }) => {}
+        }
+        self.window.request_redraw();
     }
 
     fn shortcut(&mut self, key: &Key, repeat: bool) {
@@ -301,6 +329,7 @@ impl State {
                 "]" => self.ui.brush.size = (self.ui.brush.size * BRUSH_SIZE_STEP).min(500.0),
                 "b" if !repeat => self.ui.select_preset(0),
                 "g" if !repeat => self.ui.tool = Tool::Fill,
+                "d" if !repeat => self.ui.tool = Tool::Gradient,
                 "m" if !repeat => self.ui.tool = Tool::SelectRect,
                 "l" if !repeat => self.ui.tool = Tool::SelectLasso,
                 "w" if !repeat => self.ui.tool = Tool::SelectWand,

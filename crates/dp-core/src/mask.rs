@@ -114,6 +114,32 @@ impl Mask {
         mask
     }
 
+    /// Coverage that fades from full at `start` to nothing at `end`: along
+    /// the line between them, or outwards in circles around `start` when
+    /// `radial`. Pixels before `start` are fully covered, pixels past `end`
+    /// not at all.
+    pub fn gradient(width: u32, height: u32, start: Vec2, end: Vec2, radial: bool) -> Self {
+        let mut mask = Self::new(width, height);
+        let axis = end - start;
+        let length_squared = axis.length_squared();
+        if length_squared <= f32::EPSILON {
+            return mask;
+        }
+        for y in 0..height {
+            let row = &mut mask.data[(y * width) as usize..][..width as usize];
+            for (x, value) in row.iter_mut().enumerate() {
+                let offset = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - start;
+                let position = if radial {
+                    (offset.length_squared() / length_squared).sqrt()
+                } else {
+                    offset.dot(axis) / length_squared
+                };
+                *value = ((1.0 - position.clamp(0.0, 1.0)) * 255.0).round() as u8;
+            }
+        }
+        mask
+    }
+
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -287,6 +313,34 @@ pub fn painted_bounds(rect: Rect, pixels: &[u8]) -> Rect {
 mod tests {
     use super::*;
     use glam::vec2;
+
+    #[test]
+    fn gradient_fades_from_start_to_end() {
+        // Left to right across an 11 px wide strip.
+        let linear = Mask::gradient(11, 2, vec2(0.5, 1.0), vec2(10.5, 1.0), false);
+        let row: Vec<u8> = (0..11).map(|x| linear.get(x, 0)).collect();
+        assert_eq!((row[0], row[5], row[10]), (255, 128, 0));
+        assert!(row.windows(2).all(|pair| pair[0] > pair[1]), "steadily fading: {row:?}");
+        // The fade only depends on the position along the line.
+        assert_eq!(linear.get(5, 0), linear.get(5, 1));
+
+        // Reversed, and clamped beyond both ends.
+        let reversed = Mask::gradient(11, 1, vec2(8.5, 0.5), vec2(2.5, 0.5), false);
+        assert_eq!(
+            (reversed.get(10, 0), reversed.get(8, 0), reversed.get(2, 0), reversed.get(0, 0)),
+            (255, 255, 0, 0)
+        );
+
+        // Radial: the same in every direction from the centre.
+        let radial = Mask::gradient(21, 21, vec2(10.5, 10.5), vec2(20.5, 10.5), true);
+        assert_eq!(radial.get(10, 10), 255);
+        assert_eq!(radial.get(15, 10), radial.get(10, 15));
+        assert_eq!(radial.get(15, 10), radial.get(5, 10));
+        assert_eq!(radial.get(0, 0), 0, "corners are past the radius");
+
+        // No direction, no gradient.
+        assert!(Mask::gradient(4, 4, vec2(1.0, 1.0), vec2(1.0, 1.0), false).is_empty());
+    }
 
     #[test]
     fn retain_keeps_only_the_masked_part() {

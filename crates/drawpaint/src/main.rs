@@ -3,6 +3,7 @@
 
 mod app;
 mod autosave;
+mod gestures;
 mod gpu;
 mod pointer;
 mod session;

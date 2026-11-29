@@ -19,6 +19,8 @@ pub enum Tool {
     Brush,
     /// Bucket fill of the area under the pointer.
     Fill,
+    /// Fades the paint colour to nothing along a dragged line.
+    Gradient,
     SelectRect,
     SelectLasso,
     /// Selects the area of similar colour under the pointer.
@@ -26,8 +28,8 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 5] =
-        [Tool::Brush, Tool::Fill, Tool::SelectRect, Tool::SelectLasso, Tool::SelectWand];
+    pub const ALL: [Tool; 6] =
+        [Tool::Brush, Tool::Fill, Tool::Gradient, Tool::SelectRect, Tool::SelectLasso, Tool::SelectWand];
 
     pub fn is_selection(self) -> bool {
         matches!(self, Tool::SelectRect | Tool::SelectLasso | Tool::SelectWand)
@@ -61,6 +63,9 @@ pub struct UiState {
     /// Straight sRGB-encoded paint colour.
     pub color: [f32; 3],
     pub flood: FloodSettings,
+    /// Gradients spread in circles from the start point instead of along
+    /// the dragged line.
+    pub radial_gradient: bool,
     /// Size fields of the "new canvas" dialog while it is open.
     pub new_canvas: Option<[u32; 2]>,
 }
@@ -73,6 +78,7 @@ impl Default for UiState {
             preset: 0,
             color: [0.1, 0.1, 0.1],
             flood: FloodSettings::default(),
+            radial_gradient: false,
             new_canvas: None,
         }
     }

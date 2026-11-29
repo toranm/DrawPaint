@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use dp_input::{DeviceKind, NativePen, Phase, PointerSample};
 use glam::Vec2;
+
+use crate::gestures::{self, Finger, Gesture, TouchTracker};
 use winit::event::{ElementState, MouseButton, Touch, TouchPhase};
 
 /// After a pen sample, mouse events are ignored for this long: the system may
@@ -18,7 +20,9 @@ pub struct PointerInput {
     start: Instant,
     cursor: Vec2,
     mouse_down: bool,
-    active_touch: Option<u64>,
+    tracker: TouchTracker,
+    /// The finger that is painting, if a lone finger is.
+    painting_finger: Option<u64>,
     last_pen: Option<Instant>,
     /// Arrival times of recent samples, for the samples-per-second readout.
     arrivals: VecDeque<Instant>,
@@ -32,7 +36,8 @@ impl PointerInput {
             start: Instant::now(),
             cursor: Vec2::ZERO,
             mouse_down: false,
-            active_touch: None,
+            tracker: TouchTracker::default(),
+            painting_finger: None,
             last_pen: None,
             arrivals: VecDeque::new(),
             last_sample: None,
@@ -126,37 +131,66 @@ impl PointerInput {
     }
 
     /// Handles winit touches, which is also how winit reports pens.
-    pub fn touch(&mut self, touch: &Touch, out: &mut Vec<PointerSample>) {
-        if self.native.is_some() {
-            // The native backend reports the pen with more detail. Finger
-            // painting and gestures are phase 2.
-            return;
+    ///
+    /// A lone finger paints only if no pen has ever been seen: once there is
+    /// a pen, fingers are for gestures. While the pen is near the surface,
+    /// touches are ignored altogether, since they are the pen itself or the
+    /// hand that holds it.
+    pub fn touch(&mut self, touch: &Touch, out: &mut Vec<PointerSample>) -> Option<TouchAction> {
+        if self.pen_recently_seen() {
+            self.tracker.reset();
+            return self.painting_finger.take().map(|_| TouchAction::CancelStroke);
         }
+        let pos = Vec2::new(touch.location.x as f32, touch.location.y as f32);
         let phase = match touch.phase {
-            TouchPhase::Started if self.active_touch.is_none() => {
-                self.active_touch = Some(touch.id);
-                Phase::Down
+            TouchPhase::Started => gestures::TouchPhase::Down,
+            TouchPhase::Moved => gestures::TouchPhase::Move,
+            TouchPhase::Ended | TouchPhase::Cancelled => gestures::TouchPhase::Up,
+        };
+        let (finger, gesture) = self.tracker.event(touch.id, phase, pos, Instant::now());
+        match finger {
+            Finger::Alone => {
+                let painting = self.painting_finger == Some(touch.id);
+                let stroke_phase = match phase {
+                    gestures::TouchPhase::Down if self.last_pen.is_none() => {
+                        self.painting_finger = Some(touch.id);
+                        Phase::Down
+                    }
+                    gestures::TouchPhase::Move if painting => Phase::Move,
+                    gestures::TouchPhase::Up if painting => {
+                        self.painting_finger = None;
+                        Phase::Up
+                    }
+                    _ => return None,
+                };
+                let pressure = match stroke_phase {
+                    Phase::Up => 0.0,
+                    _ => touch.force.map_or(1.0, |f| f.normalized() as f32),
+                };
+                let sample = PointerSample {
+                    device: DeviceKind::Touch,
+                    phase: stroke_phase,
+                    pos,
+                    pressure,
+                    tilt: Vec2::ZERO,
+                    twist: 0.0,
+                    time: self.now(),
+                };
+                self.record(sample, out);
+                None
             }
-            TouchPhase::Moved if self.active_touch == Some(touch.id) => Phase::Move,
-            TouchPhase::Ended | TouchPhase::Cancelled if self.active_touch == Some(touch.id) => {
-                self.active_touch = None;
-                Phase::Up
-            }
-            _ => return, // A second finger.
-        };
-        let pressure = match phase {
-            Phase::Up => 0.0,
-            _ => touch.force.map_or(1.0, |f| f.normalized() as f32),
-        };
-        let sample = PointerSample {
-            device: DeviceKind::Touch,
-            phase,
-            pos: Vec2::new(touch.location.x as f32, touch.location.y as f32),
-            pressure,
-            tilt: Vec2::ZERO,
-            twist: 0.0,
-            time: self.now(),
-        };
-        self.record(sample, out);
+            // What the first finger had started was the beginning of a
+            // gesture, not a stroke.
+            Finger::Interrupted => self.painting_finger.take().map(|_| TouchAction::CancelStroke),
+            Finger::Gesturing => gesture.map(TouchAction::Gesture),
+        }
     }
+}
+
+/// Something a touch asks of the app beyond pointer samples.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TouchAction {
+    /// Drop the stroke in progress without keeping it.
+    CancelStroke,
+    Gesture(Gesture),
 }

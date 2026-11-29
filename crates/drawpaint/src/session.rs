@@ -179,6 +179,8 @@ pub struct Session {
     fit_pending: bool,
     stroke: Option<Stroke>,
     selection_drag: Option<SelectionDrag>,
+    /// Start and end of the gradient being dragged out, in canvas pixels.
+    gradient_drag: Option<(Vec2, Vec2)>,
     transform: Option<Transform>,
     clipboard: Option<Clipboard>,
     dab_scratch: Vec<Dab>,
@@ -224,6 +226,7 @@ impl Session {
             fit_pending: true,
             stroke: None,
             selection_drag: None,
+            gradient_drag: None,
             transform: None,
             clipboard: None,
             dab_scratch: Vec::new(),
@@ -251,7 +254,7 @@ impl Session {
 
     /// Whether a stroke or a selection drag is in progress.
     pub fn is_painting(&self) -> bool {
-        self.stroke.is_some() || self.selection_drag.is_some()
+        self.stroke.is_some() || self.selection_drag.is_some() || self.gradient_drag.is_some()
     }
 
     pub fn is_transforming(&self) -> bool {
@@ -273,6 +276,10 @@ impl Session {
     /// Outline of the selection being dragged out, as a closed polygon in
     /// canvas coordinates.
     pub fn selection_preview(&self) -> Option<Vec<Vec2>> {
+        if let Some((start, end)) = self.gradient_drag {
+            // A gradient shows as the line it will follow.
+            return Some(vec![start, end]);
+        }
         match self.selection_drag.as_ref()? {
             SelectionDrag::Rect { start, end, .. } => {
                 Some(vec![*start, vec2(end.x, start.y), *end, vec2(start.x, end.y)])
@@ -530,6 +537,7 @@ impl Session {
             Phase::Down if context.may_start => match ui.tool {
                 Tool::Brush => self.begin_stroke(pos, sample, ui),
                 Tool::Fill => self.fill(pos, ui),
+                Tool::Gradient => self.gradient_drag = Some((pos, pos)),
                 Tool::SelectWand => self.select_similar(pos, ui.flood, context.combine),
                 Tool::SelectRect => {
                     let drag = SelectionDrag::Rect { start: pos, end: pos, combine: context.combine };
@@ -545,6 +553,9 @@ impl Session {
                     stroke.builder.extend(pos, sample.pressure, &mut self.dab_scratch);
                     self.flush_dabs();
                 }
+                if let Some((_, end)) = &mut self.gradient_drag {
+                    *end = pos;
+                }
                 match &mut self.selection_drag {
                     Some(SelectionDrag::Rect { end, .. }) => *end = pos,
                     Some(SelectionDrag::Lasso { points, .. }) => points.push(pos),
@@ -556,9 +567,22 @@ impl Session {
             Phase::Up => {
                 self.finish_stroke();
                 self.finish_selection_drag();
+                self.finish_gradient(ui);
             }
             Phase::Down | Phase::Hover => {}
         }
+    }
+
+    /// Abandons the stroke or drag in progress, as if it had never begun.
+    pub fn cancel_stroke(&mut self) {
+        if self.stroke.take().is_some() {
+            // Nothing was committed: emptying the stroke buffer is enough.
+            self.renderer.begin_stroke();
+            self.dab_scratch.clear();
+        }
+        self.selection_drag = None;
+        self.gradient_drag = None;
+        self.composite_dirty = true;
     }
 
     /// The active layer if it can be painted on; otherwise explains why not.
@@ -840,6 +864,20 @@ impl Session {
         let Some(layer) = self.paintable_layer() else { return };
         let mut area = self.flood(seed, ui.flood);
         area.grow(ui.flood.grow);
+        if let Some(selection) = self.document.selection() {
+            area.intersect(selection);
+        }
+        let rect = area.bounds();
+        let (color, alpha_lock) = (ui.color, layer.props.alpha_lock);
+        self.edit_pixels(layer.id, rect, |pixels| area.paint(rect, pixels, color, 1.0, alpha_lock));
+    }
+
+    /// Paints the dragged gradient onto the active layer.
+    fn finish_gradient(&mut self, ui: &UiState) {
+        let Some((start, end)) = self.gradient_drag.take() else { return };
+        let Some(layer) = self.paintable_layer() else { return };
+        let bounds = self.renderer.bounds();
+        let mut area = Mask::gradient(bounds.width, bounds.height, start, end, ui.radial_gradient);
         if let Some(selection) = self.document.selection() {
             area.intersect(selection);
         }
@@ -1311,6 +1349,7 @@ impl Session {
         }
         self.stroke = None;
         self.selection_drag = None;
+        self.gradient_drag = None;
         self.transform = None;
         self.fit_pending = true;
         self.composite_dirty = true;
@@ -2446,5 +2485,44 @@ mod tests {
         drop(session);
         std::fs::remove_dir_all(&out).unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gradient_tool_fades_across_the_drag() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        ui.tool = Tool::Gradient;
+        ui.color = [1.0, 0.0, 0.0];
+
+        // A click without dragging paints nothing.
+        click(&mut session, &mut ui, 20.0, 20.0);
+        assert!(!session.modified);
+
+        // Mid-drag the line is previewed and nothing is painted yet.
+        session.pointer(&sample(Phase::Down, 10.0, 24.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Move, 50.0, 24.0), PAINT, &mut ui);
+        assert_eq!(session.selection_preview(), Some(vec![vec2(10.0, 24.0), vec2(50.0, 24.0)]));
+        assert_eq!(pixel(&flat(&mut session), 5, 24), WHITE);
+        session.pointer(&sample(Phase::Up, 50.0, 24.0), PAINT, &mut ui);
+
+        let image = flat(&mut session);
+        assert_eq!(pixel(&image, 5, 10), RED, "solid before the start, at any height");
+        assert_eq!(pixel(&image, 60, 40), WHITE, "nothing past the end");
+        let middle = pixel(&image, 30, 24);
+        assert!(middle[0] == 255 && (120..=136).contains(&middle[1]), "half red over white: {middle:?}");
+
+        // One undo step; and the selection limits it.
+        session.apply(Action::Undo, CANVAS_AREA);
+        assert_eq!(pixel(&flat(&mut session), 5, 10), WHITE);
+        ui.tool = Tool::SelectRect;
+        drag(&mut session, &mut ui, (0.0, 0.0), (64.0, 20.0), Combine::Replace);
+        ui.tool = Tool::Gradient;
+        ui.radial_gradient = true;
+        drag(&mut session, &mut ui, (32.0, 24.0), (62.0, 24.0), Combine::Replace);
+        let image = flat(&mut session);
+        assert_eq!(pixel(&image, 32, 30), WHITE, "outside the selection");
+        let near = pixel(&image, 32, 18);
+        let far = pixel(&image, 55, 18);
+        assert!(near[1] < far[1], "fades away from the centre: {near:?} then {far:?}");
     }
 }
