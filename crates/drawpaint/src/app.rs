@@ -102,8 +102,13 @@ struct State {
 
 impl State {
     fn new(event_loop: &ActiveEventLoop) -> anyhow::Result<Self> {
+        // The same artwork as the executable's icon, as raw RGBA.
+        const ICON_SIDE: u32 = 64;
+        let icon_pixels = include_bytes!("../../../assets/icon-64.rgba").to_vec();
+        let icon = winit::window::Icon::from_rgba(icon_pixels, ICON_SIDE, ICON_SIDE).ok();
         let attributes = Window::default_attributes()
             .with_title("DrawPaint")
+            .with_window_icon(icon)
             .with_inner_size(LogicalSize::new(1280.0, 800.0));
         let window = Arc::new(event_loop.create_window(attributes).context("create window")?);
         let gpu = Gpu::new(window.clone(), event_loop.owned_display_handle())?;

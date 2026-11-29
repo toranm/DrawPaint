@@ -8,12 +8,15 @@ App de dibujo y pintura digital open source, escrita en Rust, para Windows y Lin
 
 - **Pinceles**: pluma, lápiz, aerógrafo, rotulador y borrador, con tamaño, opacidad, flujo, dureza, estabilizador y curva de presión ajustables.
 - **Capas**: crear, duplicar, borrar, fusionar, reordenar, ocultar, renombrar, opacidad, 17 modos de fusión, recorte a la capa inferior y bloqueo de alfa.
+- **Degradado** lineal o radial.
 - **Cubo de relleno** con tolerancia, referencia a todas las capas o solo a la activa, y expansión bajo el borde de las líneas.
 - **Selección**: rectángulo, lazo y varita mágica; añadir, quitar, invertir. Pinceles, cubo y borrado respetan la selección.
 - **Transformación**: mover, escalar, rotar y voltear el contenido de la capa o de la selección.
 - **Copiar, cortar y pegar** dentro de la app; lo pegado llega como capa nueva lista para colocar.
 - **Deshacer y rehacer** de todo lo anterior, limitado por memoria y no por número de pasos.
 - **Archivos**: formato propio `.dpaint` (conserva las capas), abrir PNG y JPEG, exportar a PNG y JPEG.
+- **Timelapse**: graba el proceso mientras dibujas, se guarda con el documento y se exporta a GIF o a fotogramas sueltos.
+- **Gestos táctiles**: dos dedos para mover, ampliar y rotar; toque con dos dedos para deshacer y con tres para rehacer. Sin probar todavía en una pantalla táctil real.
 - **Copias de recuperación** automáticas: si la app se cierra de forma inesperada, al volver a abrirla ofrece recuperar el trabajo.
 - **Lápiz en Windows** (Windows Ink): presión, inclinación, borrador y todos los puntos intermedios que envía la tableta. Probado con una XP-Pen Deco 01 V3.
 - Lienzo con zoom, rotación y desplazamiento; cuentagotas; aviso antes de perder cambios sin guardar.
@@ -32,7 +35,7 @@ cargo run --release -p drawpaint
 |---|---|
 | Pintar | Lápiz o botón izquierdo del ratón |
 | Tomar color del lienzo | Alt + clic |
-| Pincel / borrador / cubo | B / E / G |
+| Pincel / borrador / cubo / degradado | B / E / G / D |
 | Selección: rectángulo / lazo / varita | M / L / W |
 | Añadir a / quitar de la selección | Mayús / Ctrl al seleccionar |
 | Seleccionar todo / deseleccionar / invertir | Ctrl+A / Ctrl+D / Ctrl+Mayús+I |
@@ -49,6 +52,10 @@ cargo run --release -p drawpaint
 | Exportar imagen | Ctrl+E |
 
 También se puede abrir un archivo pasándolo como argumento: `drawpaint dibujo.dpaint`.
+
+## Aviso de Windows al ejecutar
+
+El ejecutable no está firmado, así que Windows SmartScreen avisa la primera vez que se abre una copia descargada con el navegador. Para evitarlo, antes de descomprimir el zip: clic derecho → *Propiedades* → marcar *Desbloquear* → *Aceptar*. Compilar la app en el propio equipo tampoco produce el aviso.
 
 ## Estructura
 

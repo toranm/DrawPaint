@@ -314,20 +314,29 @@ Hecho (pendiente de prueba con tableta):
 - Formato `.dpaint` versión 2 (propiedades nuevas de capa); la versión 1 se sigue abriendo.
 - Copias de recuperación: cada 2 minutos con cambios sin guardar se escribe una copia en segundo plano; si la app no se cierra bien, al arrancar ofrece recuperarla.
 
-Pendiente de la fase 2, en el orden previsto:
+También hecho, pendiente de prueba con tableta:
 
-1. Timelapse: captura y exportación a secuencia y GIF.
-2. Degradado; difumino y desenfoque como pinceles.
-3. Carpetas de capas y caché de composición.
-4. Gestos táctiles y rechazo de palma.
-5. Galería de inicio.
+- Timelapse: un fotograma (máx. 1280 px) cada vez que cambia el dibujo, como mucho cada 2 s y nunca a mitad de trazo; se guarda dentro del `.dpaint`, continúa al reabrirlo y se exporta a GIF o a fotogramas sueltos.
+- Degradado lineal y radial, del color activo a transparente.
+- Gestos táctiles (dos dedos: mover, ampliar, rotar; toque de dos dedos: deshacer; de tres: rehacer) y rechazo de palma. La lógica está probada con tests; **sin probar en una pantalla táctil real**.
+- Grupos de recorte exactos (la base y sus capas recortadas se componen como una sola).
+- Caché de composición: lo que hay debajo de la capa en la que se trabaja se compone una vez por trazo.
+- Icono de la aplicación (ventana y ejecutable de Windows).
+
+Pendiente de la fase 2:
+
+1. Carpetas de capas (cambia el modelo de documento de lista a árbol).
+2. Difumino y desenfoque como pinceles (el motor actual acumula cobertura y no lee el color del lienzo durante el trazo).
+3. Galería de inicio (necesita miniaturas dentro del `.dpaint` y lista de recientes).
 
 Limitaciones conocidas de lo ya hecho:
 
-- **Recorte con base translúcida**: si la capa base tiene opacidad menor que 100 %, la capa recortada se mezcla de forma aproximada (deja ver parte de la base). El resultado exacto exige componer el grupo aparte; se hará junto con las carpetas.
 - **Transformación**: interpolación bilineal, sin filtrado al reducir mucho (puede verse dentado); sin transformación libre de esquinas, perspectiva ni malla (fase 4). Al aplicarla se pierde la selección.
 - **Selección**: bordes sin suavizar y sin difuminado, expansión ni contracción; el contorno no está animado. No se guarda en el archivo.
 - **Cubo**: sin cierre de huecos (fase 4).
+- **Timelapse**: las copias de recuperación no lo incluyen (tras un cierre inesperado se recupera el dibujo, no su grabación). Los fotogramas de trabajo viven en la carpeta temporal del sistema hasta que se guarda el documento. El GIF se limita a 400 fotogramas de 720 px.
+- **Degradado**: un solo color hacia transparente; sin degradados de varios colores ni vista previa del resultado mientras se arrastra (solo la línea).
+- **Firma de código**: el ejecutable no está firmado, por lo que SmartScreen avisa al abrir una copia descargada con el navegador. Solución real: firmar las releases (SignPath ofrece firma gratuita a proyectos open source, previa solicitud).
 - **Portapapeles**: interno de la app; todavía no se comparte con el portapapeles del sistema (no se puede pegar desde otro programa ni hacia él).
 - **Copias de recuperación**: se guardan en `%APPDATA%\DrawPaint\recovery` (Windows) o `~/.local/share/DrawPaint/recovery` (Linux). La lectura de las capas desde la GPU ocurre en el hilo principal (solo la compresión y la escritura van en segundo plano), así que en lienzos grandes puede notarse una pausa breve. Con dos ventanas abiertas a la vez, la segunda ofrece recuperar la copia de la primera.
 - **Compresión del `.dpaint`**: Deflate del propio ZIP en lugar de zstd, y capas completas en lugar de recortadas. El formato lleva número de versión para poder cambiarlo.

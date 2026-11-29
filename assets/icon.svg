@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="paper" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3b2a8f"/>
+      <stop offset="1" stop-color="#16123a"/>
+    </linearGradient>
+    <linearGradient id="ink" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#ff5f8a"/>
+      <stop offset="0.5" stop-color="#ffb347"/>
+      <stop offset="1" stop-color="#ffe98a"/>
+    </linearGradient>
+  </defs>
+  <!-- The canvas -->
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#paper)"/>
+  <!-- One pressure-sensitive stroke: thin where the pen lands, thick where it leans in -->
+  <path fill="url(#ink)"
+        d="M46 190
+           C 70 150, 96 96, 122 96
+           C 150 96, 132 168, 160 168
+           C 186 168, 198 104, 214 62
+           C 206 118, 196 196, 158 198
+           C 122 200, 136 128, 120 128
+           C 104 128, 80 168, 46 190 Z"/>
+  <!-- The pen tip at the end of the stroke -->
+  <circle cx="214" cy="60" r="11" fill="#ffffff"/>
+</svg>
