@@ -2,7 +2,7 @@ use dp_brush::Dab;
 use dp_core::{Document, Layer, LayerId, Mask, PixelStore, Rect};
 use glam::{Affine2, Vec2};
 
-use crate::compositor::{Blend, Group, LayerCompositor};
+use crate::compositor::{Blend, Group, LayerCompositor, Source};
 use crate::floating::FloatingLayer;
 use crate::pixels::LayerPixels;
 use crate::present::CanvasPresenter;
@@ -58,7 +58,7 @@ impl CanvasRenderer {
     ) -> Self {
         let size = (document.width(), document.height());
         let mut pixels = LayerPixels::new(device.clone(), queue.clone(), size);
-        for layer in document.layers() {
+        for layer in document.layers().iter().filter(|layer| !layer.is_folder()) {
             pixels.create_layer(layer.id);
         }
         let (selection_texture, selection) = create_texture(
@@ -214,35 +214,17 @@ impl CanvasRenderer {
                 Some(&self.pixels.get(id)?.view)
             }
         };
-        let blend_of = |layer: &Layer| -> Option<Blend<'_>> {
-            Some(Blend { view: view_of(layer.id)?, opacity: layer.props.opacity, mode: layer.props.blend })
-        };
-        let shown = |layer: &Layer| layer.props.visible && layer.props.opacity > 0.0;
+        let groups = groups_in(document, None, &view_of);
 
-        // Each unclipped layer forms a group with the clipped layers
-        // directly above it. A hidden base hides its whole group.
-        let mut groups: Vec<Group<'_>> = Vec::new();
-        let mut base_shown = false;
-        // Index in `groups` of the group that contains the layer being
-        // worked on.
-        let mut working_group = None;
-        for (index, layer) in document.layers().iter().enumerate() {
-            // A clipped bottom layer has nothing to clip to and stands alone.
-            let clipped = layer.props.clip && index > 0;
-            if !clipped {
-                base_shown = shown(layer);
-                if let Some(base) = blend_of(layer).filter(|_| base_shown) {
-                    groups.push(Group { base, clipped: Vec::new() });
-                }
-            } else if base_shown && shown(layer) {
-                if let (Some(group), Some(blend)) = (groups.last_mut(), blend_of(layer)) {
-                    group.clipped.push(blend);
-                }
+        // The top-level group that holds the layer being worked on, however
+        // deep inside folders it is.
+        let working_group = painted.and_then(|id| {
+            let mut root = document.layer(id)?;
+            while let Some(parent) = root.parent.and_then(|parent| document.layer(parent)) {
+                root = parent;
             }
-            if painted == Some(layer.id) && base_shown {
-                working_group = groups.len().checked_sub(1);
-            }
-        }
+            top_level_group_of(document, root.id)
+        });
 
         // While one layer is being worked on nothing below its group can
         // change, so that part is composited once and kept.
@@ -311,4 +293,74 @@ impl CanvasRenderer {
         self.queue.submit([encoder.finish()]);
         self.read_composite(self.bounds())
     }
+}
+
+fn is_shown(layer: &Layer) -> bool {
+    layer.props.visible && layer.props.opacity > 0.0
+}
+
+/// Whether a layer is drawn clipped to the one below it in its folder.
+/// Folders themselves are never clipped, and the bottom layer of a folder
+/// has nothing to clip to.
+fn is_clipped(document: &Document, layer: &Layer) -> bool {
+    layer.props.clip && !layer.is_folder() && document.clip_base(layer.id).is_some()
+}
+
+/// Builds the groups to composite for the contents of `parent`: each
+/// unclipped layer or folder with the clipped layers directly above it.
+/// A hidden base hides its whole group.
+fn groups_in<'a>(
+    document: &Document,
+    parent: Option<LayerId>,
+    view_of: &impl Fn(LayerId) -> Option<&'a wgpu::TextureView>,
+) -> Vec<Group<'a>> {
+    let mut groups: Vec<Group<'a>> = Vec::new();
+    let mut base_shown = false;
+    for layer in document.children(parent) {
+        if is_clipped(document, layer) {
+            if let (true, Some(group), Some(view)) =
+                (base_shown && is_shown(layer), groups.last_mut(), view_of(layer.id))
+            {
+                group.clipped.push(Blend { view, opacity: layer.props.opacity, mode: layer.props.blend });
+            }
+            continue;
+        }
+        base_shown = is_shown(layer);
+        if !base_shown {
+            continue;
+        }
+        let source = if layer.is_folder() {
+            Some(Source::Folder(groups_in(document, Some(layer.id), view_of)))
+        } else {
+            view_of(layer.id).map(Source::Layer)
+        };
+        match source {
+            Some(source) => groups.push(Group {
+                source,
+                opacity: layer.props.opacity,
+                mode: layer.props.blend,
+                clipped: Vec::new(),
+            }),
+            None => base_shown = false,
+        }
+    }
+    groups
+}
+
+/// The position, among the top-level groups that [`groups_in`] builds, of
+/// the group that the top-level layer `id` belongs to. `None` if it is
+/// hidden.
+fn top_level_group_of(document: &Document, id: LayerId) -> Option<usize> {
+    let mut count = 0;
+    let mut base_shown = false;
+    for layer in document.children(None) {
+        if !is_clipped(document, layer) {
+            base_shown = is_shown(layer);
+            count += usize::from(base_shown);
+        }
+        if layer.id == id {
+            return (base_shown && count > 0).then(|| count - 1);
+        }
+    }
+    None
 }

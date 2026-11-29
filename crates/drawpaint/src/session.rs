@@ -450,7 +450,8 @@ impl Session {
     fn snapshot(&mut self) -> autosave::Snapshot {
         let merged = self.renderer.flatten(&self.document);
         let bounds = self.renderer.bounds();
-        let ids: Vec<LayerId> = self.document.layers().iter().map(|layer| layer.id).collect();
+        let pixel_layers = self.document.layers().iter().filter(|layer| !layer.is_folder());
+        let ids: Vec<LayerId> = pixel_layers.map(|layer| layer.id).collect();
         let layers = ids.into_iter().map(|id| (id, self.renderer.pixels().read_rect(id, bounds))).collect();
         autosave::Snapshot { document: self.document.clone(), layers, merged, original: self.path.clone() }
     }
@@ -588,12 +589,122 @@ impl Session {
     /// The active layer if it can be painted on; otherwise explains why not.
     fn paintable_layer(&mut self) -> Option<Layer> {
         let layer = self.document.active_layer();
-        if layer.props.visible {
-            Some(layer.clone())
+        let problem = if layer.is_folder() {
+            "Hay una carpeta seleccionada. Elige una capa para pintar en ella."
+        } else if !self.document.is_shown(layer.id) {
+            "La capa activa está oculta. Hazla visible para pintar en ella."
         } else {
-            self.error = Some("La capa activa está oculta. Hazla visible para pintar en ella.".to_owned());
-            None
+            return Some(layer.clone());
+        };
+        self.error = Some(problem.to_owned());
+        None
+    }
+
+    // --- Layer structure -----------------------------------------------------
+
+    /// Where a new layer goes: on top inside the active folder, or directly
+    /// above the active layer, in its folder.
+    fn insertion_point(&self) -> (usize, Option<LayerId>) {
+        let active = self.document.active_layer();
+        let index = self.document.index_of(active.id).unwrap_or(0);
+        if active.is_folder() {
+            (index, Some(active.id))
+        } else {
+            (index + 1, active.parent)
         }
+    }
+
+    fn add_layer(&mut self, folder: bool) -> bool {
+        let active = self.document.active_layer();
+        // A new folder goes beside the active one, not inside it.
+        let (index, parent) = if folder {
+            let end = self.document.block(active.id).map_or(0, |block| block.end);
+            (end, active.parent)
+        } else {
+            self.insertion_point()
+        };
+        let mut layer = if folder { self.document.new_folder() } else { self.document.new_layer() };
+        layer.parent = parent;
+        let edit = Edit::InsertLayer { index, layer, pixels: None };
+        self.history.perform(edit, &mut self.document, self.renderer.pixels())
+    }
+
+    /// Deletes a layer, or a folder with everything in it, as one undo step.
+    fn delete_layer(&mut self, id: LayerId) -> bool {
+        let Some(block) = self.document.block(id) else { return false };
+        let layers = self.document.layers();
+        // At least one pixel layer must be left to paint on.
+        let pixel_layers =
+            |range: std::ops::Range<usize>| layers[range].iter().filter(|layer| !layer.is_folder()).count();
+        if pixel_layers(block.clone()) >= pixel_layers(0..layers.len()) {
+            self.error = Some("No se puede borrar: debe quedar al menos una capa.".to_owned());
+            return false;
+        }
+        // Contents come before their folder, so each folder is empty by the
+        // time it is removed.
+        let removals = layers[block].iter().map(|layer| Edit::RemoveLayer { id: layer.id }).collect();
+        self.history.perform(Edit::Group(removals), &mut self.document, self.renderer.pixels())
+    }
+
+    /// The layers beside `id` in its folder, bottom to top, and its position
+    /// among them.
+    fn siblings(&self, id: LayerId) -> Option<(Vec<LayerId>, usize)> {
+        let parent = self.document.layer(id)?.parent;
+        let siblings: Vec<LayerId> = self.document.children(parent).map(|layer| layer.id).collect();
+        let position = siblings.iter().position(|sibling| *sibling == id)?;
+        Some((siblings, position))
+    }
+
+    fn perform_move(&mut self, id: LayerId, to: usize, parent: Option<LayerId>) -> bool {
+        let edit = Edit::MoveLayer { id, to, parent };
+        self.history.perform(edit, &mut self.document, self.renderer.pixels())
+    }
+
+    /// Moves a layer past the next one beside it in its folder.
+    fn move_layer(&mut self, id: LayerId, up: bool) -> bool {
+        let Some((siblings, position)) = self.siblings(id) else { return false };
+        let neighbour =
+            if up { siblings.get(position + 1) } else { position.checked_sub(1).map(|i| &siblings[i]) };
+        let (Some(own), Some(other)) =
+            (self.document.block(id), neighbour.and_then(|other| self.document.block(*other)))
+        else {
+            return false;
+        };
+        // Positions are counted in the list without the moved layers.
+        let to = if up { other.end - own.len() } else { other.start };
+        let parent = self.document.layer(id).and_then(|layer| layer.parent);
+        self.perform_move(id, to, parent)
+    }
+
+    /// Moves a layer into the folder directly above it, as its top content.
+    fn move_into_folder(&mut self, id: LayerId) -> bool {
+        let Some((siblings, position)) = self.siblings(id) else { return false };
+        let Some(folder) = siblings
+            .get(position + 1)
+            .filter(|next| self.document.layer(**next).is_some_and(Layer::is_folder))
+        else {
+            return false;
+        };
+        let (Some(own), Some(folder_index)) = (self.document.block(id), self.document.index_of(*folder))
+        else {
+            return false;
+        };
+        let moved = self.perform_move(id, folder_index - own.len(), Some(*folder));
+        if !moved {
+            self.error = Some("No se puede: las carpetas no admiten más niveles.".to_owned());
+        }
+        moved
+    }
+
+    /// Moves a layer out of its folder, to just above it.
+    fn move_out_of_folder(&mut self, id: LayerId) -> bool {
+        let Some(folder) = self.document.layer(id).and_then(|layer| layer.parent) else { return false };
+        let (Some(own), Some(folder_index)) = (self.document.block(id), self.document.index_of(folder))
+        else {
+            return false;
+        };
+        let grandparent = self.document.layer(folder).and_then(|layer| layer.parent);
+        self.perform_move(id, folder_index + 1 - own.len(), grandparent)
     }
 
     fn begin_stroke(&mut self, pos: Vec2, sample: &PointerSample, ui: &UiState) {
@@ -1023,8 +1134,9 @@ impl Session {
             pixels[to..to + len].copy_from_slice(&clipboard.pixels[from..from + len]);
         }
 
-        let index = self.document.index_of(self.document.active()).map_or(0, |i| i + 1);
-        let layer = self.document.new_layer();
+        let (index, parent) = self.insertion_point();
+        let mut layer = self.document.new_layer();
+        layer.parent = parent;
         let insert = Edit::InsertLayer { index, layer, pixels: Some(Snapshot::new(bounds, &pixels)) };
         // The old selection would otherwise limit what can be moved.
         let edit = Edit::Group(vec![insert, Edit::SetSelection(None)]);
@@ -1038,24 +1150,30 @@ impl Session {
 
     fn duplicate_layer(&mut self, id: LayerId) -> bool {
         let Some(index) = self.document.index_of(id) else { return false };
-        if !self.document.can_add_layer() {
+        let original = self.document.layers()[index].clone();
+        if original.is_folder() || !self.document.can_add_layer() {
             return false;
         }
         let bounds = self.renderer.bounds();
         let pixels = self.renderer.pixels().read_rect(id, bounds);
         let mut copy = self.document.new_layer();
-        let original = &self.document.layers()[index].props;
-        copy.props = dp_core::LayerProps { name: format!("{} copia", original.name), ..original.clone() };
+        copy.props = dp_core::LayerProps { name: format!("{} copia", original.props.name), ..original.props };
+        copy.parent = original.parent;
         let edit =
             Edit::InsertLayer { index: index + 1, layer: copy, pixels: Some(Snapshot::new(bounds, &pixels)) };
         self.history.perform(edit, &mut self.document, self.renderer.pixels())
     }
 
-    /// Merges a layer into the one below it, as a single undo step.
+    /// Merges a layer into the layer directly below it in the same folder,
+    /// as a single undo step.
     fn merge_down(&mut self, id: LayerId) -> bool {
         let Some(index) = self.document.index_of(id).filter(|&index| index > 0) else { return false };
-        let below = self.document.layers()[index - 1].id;
         let above = self.document.layers()[index].clone();
+        let below = &self.document.layers()[index - 1];
+        if above.is_folder() || below.is_folder() || below.parent != above.parent {
+            return false;
+        }
+        let below = below.id;
         let Some(merged) = self.renderer.merged_pixels(below, &above) else { return false };
         let snapshot = Snapshot::new(self.renderer.bounds(), &merged);
         let edit = Edit::Group(vec![Edit::Pixels { layer: below, snapshot }, Edit::RemoveLayer { id }]);
@@ -1222,32 +1340,12 @@ impl Session {
                 self.clear_selected();
                 false
             }
-            Action::AddLayer => {
-                // Directly above the active layer.
-                let index = self.document.index_of(self.document.active()).map_or(0, |i| i + 1);
-                let layer = self.document.new_layer();
-                let edit = Edit::InsertLayer { index, layer, pixels: None };
-                self.history.perform(edit, &mut self.document, self.renderer.pixels())
-            }
-            Action::DeleteLayer(id) => {
-                self.history.perform(Edit::RemoveLayer { id }, &mut self.document, self.renderer.pixels())
-            }
-            Action::MoveLayer { id, up } => {
-                let target = self.document.index_of(id).and_then(|index| {
-                    if up {
-                        (index + 1 < self.document.layers().len()).then_some(index + 1)
-                    } else {
-                        index.checked_sub(1)
-                    }
-                });
-                target.is_some_and(|to| {
-                    self.history.perform(
-                        Edit::MoveLayer { id, to },
-                        &mut self.document,
-                        self.renderer.pixels(),
-                    )
-                })
-            }
+            Action::AddLayer => self.add_layer(false),
+            Action::AddFolder => self.add_layer(true),
+            Action::DeleteLayer(id) => self.delete_layer(id),
+            Action::MoveLayer { id, up } => self.move_layer(id, up),
+            Action::MoveIntoFolder(id) => self.move_into_folder(id),
+            Action::MoveOutOfFolder(id) => self.move_out_of_folder(id),
             Action::SelectLayer(id) => {
                 self.document.set_active(id);
                 false
@@ -2524,5 +2622,108 @@ mod tests {
         let near = pixel(&image, 32, 18);
         let far = pixel(&image, 55, 18);
         assert!(near[1] < far[1], "fades away from the centre: {near:?} then {far:?}");
+    }
+
+    fn layer_names(session: &Session) -> Vec<String> {
+        session
+            .document
+            .layers()
+            .iter()
+            .map(|layer| format!("{}{}", "  ".repeat(session.document.depth(layer.id)), layer.props.name))
+            .collect()
+    }
+
+    #[test]
+    fn folders_group_move_and_delete_layers() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        let first = session.document.active();
+        hard_brush(&mut ui, [1.0, 0.0, 0.0]);
+        draw_line(&mut session, &mut ui, 12.0);
+
+        // A folder above the layer; the layer goes into it.
+        session.apply(Action::AddFolder, CANVAS_AREA);
+        let folder = session.document.active();
+        assert!(session.document.active_layer().is_folder());
+        session.apply(Action::MoveIntoFolder(first), CANVAS_AREA);
+        assert_eq!(layer_names(&session), ["  Capa 1", "Carpeta 2"]);
+
+        // With the folder active, a new layer is created inside it, on top.
+        session.apply(Action::SelectLayer(folder), CANVAS_AREA);
+        session.apply(Action::AddLayer, CANVAS_AREA);
+        let second = session.document.active();
+        assert_eq!(layer_names(&session), ["  Capa 1", "  Capa 3", "Carpeta 2"]);
+        hard_brush(&mut ui, [0.0, 0.0, 1.0]);
+        draw_line(&mut session, &mut ui, 30.0);
+        let image = flat(&mut session);
+        assert_eq!((pixel(&image, 30, 12), pixel(&image, 30, 30)), (RED, BLUE));
+
+        // Up and down move a layer among the ones beside it in the folder.
+        session.apply(Action::MoveLayer { id: second, up: false }, CANVAS_AREA);
+        assert_eq!(layer_names(&session), ["  Capa 3", "  Capa 1", "Carpeta 2"]);
+        session.apply(Action::MoveLayer { id: second, up: false }, CANVAS_AREA);
+        assert_eq!(layer_names(&session), ["  Capa 3", "  Capa 1", "Carpeta 2"], "already at the bottom");
+        // Out of the folder: just above it.
+        session.apply(Action::MoveOutOfFolder(second), CANVAS_AREA);
+        assert_eq!(layer_names(&session), ["  Capa 1", "Carpeta 2", "Capa 3"]);
+        // A whole folder moves with its contents.
+        session.apply(Action::MoveLayer { id: folder, up: true }, CANVAS_AREA);
+        assert_eq!(layer_names(&session), ["Capa 3", "  Capa 1", "Carpeta 2"]);
+
+        // Hiding the folder hides its layer, and it cannot be painted on.
+        let hidden =
+            dp_core::LayerProps { visible: false, ..session.document.layer(folder).unwrap().props.clone() };
+        session.apply(Action::SetLayerProps { id: folder, props: hidden, finished: true }, CANVAS_AREA);
+        assert_eq!(pixel(&flat(&mut session), 30, 12), WHITE);
+        session.apply(Action::SelectLayer(first), CANVAS_AREA);
+        draw_line(&mut session, &mut ui, 40.0);
+        assert!(session.error.is_some());
+        session.apply(Action::DismissError, CANVAS_AREA);
+        // Nor can a folder itself be painted on.
+        session.apply(Action::Undo, CANVAS_AREA);
+        session.apply(Action::SelectLayer(folder), CANVAS_AREA);
+        draw_line(&mut session, &mut ui, 40.0);
+        assert!(session.error.take().is_some());
+
+        // Deleting the folder deletes its contents, in one undo step.
+        let before = flat(&mut session);
+        session.apply(Action::DeleteLayer(folder), CANVAS_AREA);
+        assert_eq!(layer_names(&session), ["Capa 3"]);
+        assert_eq!(pixel(&flat(&mut session), 30, 12), WHITE);
+        session.apply(Action::Undo, CANVAS_AREA);
+        assert_eq!(layer_names(&session), ["Capa 3", "  Capa 1", "Carpeta 2"]);
+        assert_eq!(flat(&mut session), before);
+
+        // The last pixel layer cannot go, even inside a folder.
+        session.apply(Action::DeleteLayer(second), CANVAS_AREA);
+        assert_eq!(layer_names(&session), ["  Capa 1", "Carpeta 2"]);
+        session.apply(Action::DeleteLayer(folder), CANVAS_AREA);
+        assert!(session.error.take().is_some());
+        assert_eq!(layer_names(&session), ["  Capa 1", "Carpeta 2"]);
+    }
+
+    #[test]
+    fn folders_survive_saving_and_recovery_copies() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        let first = session.document.active();
+        draw_line(&mut session, &mut ui, 12.0);
+        session.apply(Action::AddFolder, CANVAS_AREA);
+        session.apply(Action::MoveIntoFolder(first), CANVAS_AREA);
+        session.apply(Action::AddFolder, CANVAS_AREA);
+        let document = session.document.clone();
+        let image = flat(&mut session);
+
+        let dir = temp_dir("folders");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("folders.dpaint");
+        session.save_to(&file).unwrap();
+        session.new_document(8, 8).unwrap();
+        session.open_path(&file).unwrap();
+        assert_eq!(session.document, document);
+        assert_eq!(flat(&mut session), image);
+        // A recovery copy only reads back the layers that have pixels.
+        assert_eq!(session.snapshot().layers.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

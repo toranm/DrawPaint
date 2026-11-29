@@ -4,7 +4,9 @@ mod document;
 mod image_file;
 pub mod timelapse;
 
-pub use document::{load_document, save_document, LoadedDocument, DOCUMENT_EXTENSION};
+pub use document::{
+    load_document, read_thumbnail, save_document, LoadedDocument, Thumbnail, DOCUMENT_EXTENSION,
+};
 pub use image_file::{export_image, import_image, write_png, ImportedImage};
 
 #[derive(Debug, thiserror::Error)]

@@ -160,6 +160,12 @@ pub enum Action {
     ActualSize,
     ResetRotation,
     AddLayer,
+    /// Adds an empty folder above the active layer.
+    AddFolder,
+    /// Moves a layer into the folder directly above it.
+    MoveIntoFolder(LayerId),
+    /// Moves a layer out of its folder, to just above it.
+    MoveOutOfFolder(LayerId),
     DuplicateLayer(LayerId),
     DeleteLayer(LayerId),
     /// Merges a layer into the one below it.

@@ -278,8 +278,12 @@ fn selection_hint(ui: &mut egui::Ui) {
 pub(crate) fn layer_panel(ui: &mut egui::Ui, frame: &Frame<'_>, actions: &mut Vec<Action>) {
     let document = frame.document;
     let active = document.active_layer();
-    let active_index = document.index_of(active.id).unwrap_or(0);
-    let count = document.layers().len();
+    let is_folder = active.is_folder();
+    // The layers beside the active one in its folder, bottom to top.
+    let siblings: Vec<&dp_core::Layer> = document.children(active.parent).collect();
+    let position = siblings.iter().position(|layer| layer.id == active.id).unwrap_or(0);
+    let below = position.checked_sub(1).map(|index| siblings[index]);
+    let above = siblings.get(position + 1).copied();
 
     egui::Panel::right("layers").resizable(false).default_size(SIDE_PANEL_WIDTH).show(ui, |ui| {
         ui.add_space(4.0);
@@ -291,15 +295,31 @@ pub(crate) fn layer_panel(ui: &mut egui::Ui, frame: &Frame<'_>, actions: &mut Ve
         };
         ui.horizontal_wrapped(|ui| {
             let can_add = document.can_add_layer();
-            button(ui, can_add, "Nueva", "Nueva capa sobre la activa", Action::AddLayer);
-            button(ui, can_add, "Duplicar", "Copia la capa activa", Action::DuplicateLayer(active.id));
-            button(ui, count > 1, "Borrar", "Borra la capa activa", Action::DeleteLayer(active.id));
+            button(
+                ui,
+                can_add,
+                "Nueva",
+                "Nueva capa sobre la activa, o dentro de la carpeta activa",
+                Action::AddLayer,
+            );
+            button(ui, can_add, "Carpeta", "Nueva carpeta sobre la capa activa", Action::AddFolder);
+            let duplicate = Action::DuplicateLayer(active.id);
+            button(ui, can_add && !is_folder, "Duplicar", "Copia la capa activa", duplicate);
+            let delete_hint =
+                if is_folder { "Borra la carpeta y todo su contenido" } else { "Borra la capa activa" };
+            button(ui, document.layers().len() > 1, "Borrar", delete_hint, Action::DeleteLayer(active.id));
+            let can_merge = !is_folder && below.is_some_and(|layer| !layer.is_folder());
             let merge_hint = "Fusiona la capa activa con la de debajo";
-            button(ui, active_index > 0, "Fusionar", merge_hint, Action::MergeDown(active.id));
+            button(ui, can_merge, "Fusionar", merge_hint, Action::MergeDown(active.id));
             let up = Action::MoveLayer { id: active.id, up: true };
-            button(ui, active_index + 1 < count, "Subir", "Sube la capa", up);
+            button(ui, above.is_some(), "Subir", "Sube la capa dentro de su carpeta", up);
             let down = Action::MoveLayer { id: active.id, up: false };
-            button(ui, active_index > 0, "Bajar", "Baja la capa", down);
+            button(ui, below.is_some(), "Bajar", "Baja la capa dentro de su carpeta", down);
+            let into = Action::MoveIntoFolder(active.id);
+            let into_hint = "Mete la capa en la carpeta que tiene justo encima";
+            button(ui, above.is_some_and(|layer| layer.is_folder()), "Meter", into_hint, into);
+            let out = Action::MoveOutOfFolder(active.id);
+            button(ui, active.parent.is_some(), "Sacar", "Saca la capa de su carpeta", out);
         });
 
         // Properties of the active layer. Each widget reports whether its
@@ -316,14 +336,17 @@ pub(crate) fn layer_panel(ui: &mut egui::Ui, frame: &Frame<'_>, actions: &mut Ve
         );
         let opacity = ui.add(percent_slider(&mut props.opacity, "Opacidad"));
         finished |= opacity.drag_stopped() || opacity.lost_focus();
-        finished |= ui
-            .checkbox(&mut props.alpha_lock, "Bloquear alfa")
-            .on_hover_text("Pintar cambia el color, pero no la transparencia de la capa.")
-            .changed();
-        finished |= ui
-            .checkbox(&mut props.clip, "Recortar a la capa inferior")
-            .on_hover_text("La capa solo se ve donde la capa de debajo tiene pintura.")
-            .changed();
+        // These two only make sense for layers with pixels of their own.
+        ui.add_enabled_ui(!is_folder, |ui| {
+            finished |= ui
+                .checkbox(&mut props.alpha_lock, "Bloquear alfa")
+                .on_hover_text("Pintar cambia el color, pero no la transparencia de la capa.")
+                .changed();
+            finished |= ui
+                .checkbox(&mut props.clip, "Recortar a la capa inferior")
+                .on_hover_text("La capa solo se ve donde la capa de debajo tiene pintura.")
+                .changed();
+        });
         let name = ui.add(egui::TextEdit::singleline(&mut props.name).hint_text("Nombre"));
         finished |= name.lost_focus();
         if props != active.props || finished {
@@ -335,14 +358,21 @@ pub(crate) fn layer_panel(ui: &mut egui::Ui, frame: &Frame<'_>, actions: &mut Ve
             // The top layer is listed first.
             for layer in document.layers().iter().rev() {
                 ui.horizontal(|ui| {
+                    // Contents are indented under their folder.
+                    ui.add_space(document.depth(layer.id) as f32 * 14.0);
                     let mut visible = layer.props.visible;
                     if ui.checkbox(&mut visible, "").on_hover_text("Visible").changed() {
                         let props = LayerProps { visible, ..layer.props.clone() };
                         actions.push(Action::SetLayerProps { id: layer.id, props, finished: true });
                     }
-                    // Clipped layers are indented under the layer they follow.
-                    let marker = if layer.props.clip { "↳ " } else { "" };
-                    let lock = if layer.props.alpha_lock { " (α)" } else { "" };
+                    let marker = if layer.is_folder() {
+                        "▾ "
+                    } else if layer.props.clip {
+                        "↳ "
+                    } else {
+                        ""
+                    };
+                    let lock = if layer.props.alpha_lock && !layer.is_folder() { " (α)" } else { "" };
                     let label = format!("{marker}{}{lock}", layer.props.name);
                     let selected = layer.id == active.id;
                     if ui.selectable_label(selected, label).clicked() && !selected {

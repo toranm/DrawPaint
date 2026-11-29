@@ -516,3 +516,119 @@ fn layers_below_a_stroke_are_composited_once_and_reused() {
     let third = frame(&mut renderer, &document, &[dab(60.0)]);
     assert_eq!(pixel(&third, 200, 128), [255, 255, 0, 255]);
 }
+
+/// Inserts a new folder at the top and returns its id.
+fn add_folder(document: &mut Document, renderer: &mut CanvasRenderer, history: &mut History) -> LayerId {
+    let folder = document.new_folder();
+    let id = folder.id;
+    let index = document.layers().len();
+    assert!(history.perform(
+        Edit::InsertLayer { index, layer: folder, pixels: None },
+        document,
+        renderer.pixels()
+    ));
+    id
+}
+
+/// Moves a top-level layer into `folder`, as its topmost content.
+fn move_into(
+    document: &mut Document,
+    renderer: &mut CanvasRenderer,
+    history: &mut History,
+    id: LayerId,
+    folder: LayerId,
+) {
+    // The folder's position once the moved layers are taken out of the list.
+    let block = document.block(id).unwrap();
+    let folder_index = document.index_of(folder).unwrap();
+    let to = if block.start < folder_index { folder_index - block.len() } else { folder_index };
+    let edit = Edit::MoveLayer { id, to, parent: Some(folder) };
+    assert!(history.perform(edit, document, renderer.pixels()));
+}
+
+#[test]
+fn folders_composite_their_contents_as_one() {
+    let Some((_turn, mut document, mut renderer)) = setup() else { return };
+    let mut history = History::new(usize::MAX);
+    let floor = document.active();
+    let red = add_layer(&mut document, &mut renderer, &mut history);
+    let blue = add_layer(&mut document, &mut renderer, &mut history);
+    let folder = add_folder(&mut document, &mut renderer, &mut history);
+    move_into(&mut document, &mut renderer, &mut history, red, folder);
+    move_into(&mut document, &mut renderer, &mut history, blue, folder);
+    // Floor: green everywhere. In the folder: red on the left half, with a
+    // blue band across the middle on top of it.
+    renderer.pixels().write_rect(floor, full(), &solid([0, 255, 0, 255]));
+    fill_rect(&mut renderer, red, Rect::new(0, 0, SIZE / 2, SIZE), [255, 0, 0, 255]);
+    fill_rect(&mut renderer, blue, Rect::new(0, 100, SIZE, 56), [0, 0, 255, 255]);
+    let mut set = |document: &mut Document, id: LayerId, change: &dyn Fn(&mut LayerProps)| {
+        let mut props = document.layer(id).unwrap().props.clone();
+        change(&mut props);
+        assert!(history.perform_props(id, props, document));
+        history.close_props();
+    };
+
+    let flat = renderer.flatten(&document);
+    assert_eq!(pixel(&flat, 10, 10), [255, 0, 0, 255]);
+    assert_eq!(pixel(&flat, 10, 128), [0, 0, 255, 255]);
+    assert_eq!(pixel(&flat, 200, 10), [0, 255, 0, 255]);
+
+    // Half-transparent folder: its contents fade as one picture, so the red
+    // under the blue band does not show through it.
+    set(&mut document, folder, &|props| props.opacity = 0.5);
+    let flat = renderer.flatten(&document);
+    assert!(close(pixel(&flat, 10, 128), [0, 128, 128, 255]), "{:?}", pixel(&flat, 10, 128));
+    assert!(close(pixel(&flat, 10, 10), [128, 128, 0, 255]), "{:?}", pixel(&flat, 10, 10));
+
+    // A folder's blend mode applies to the folder as a whole.
+    set(&mut document, folder, &|props| {
+        props.opacity = 1.0;
+        props.blend = BlendMode::Multiply;
+    });
+    let flat = renderer.flatten(&document);
+    assert_eq!(pixel(&flat, 10, 10), [0, 0, 0, 255], "red x green");
+    assert_eq!(pixel(&flat, 200, 10), [0, 255, 0, 255], "empty parts of the folder change nothing");
+
+    // Hiding the folder hides everything in it.
+    set(&mut document, folder, &|props| props.visible = false);
+    let flat = renderer.flatten(&document);
+    assert_eq!(pixel(&flat, 10, 128), [0, 255, 0, 255]);
+}
+
+#[test]
+fn layers_clip_to_folders_and_strokes_show_inside_them() {
+    let Some((_turn, mut document, mut renderer)) = setup() else { return };
+    let mut history = History::new(usize::MAX);
+    let floor = document.active();
+    let shape = add_layer(&mut document, &mut renderer, &mut history);
+    let outer = add_folder(&mut document, &mut renderer, &mut history);
+    let inner = add_folder(&mut document, &mut renderer, &mut history);
+    // floor, [outer: [inner: shape]], then a layer clipped to the outer folder.
+    move_into(&mut document, &mut renderer, &mut history, shape, inner);
+    move_into(&mut document, &mut renderer, &mut history, inner, outer);
+    let shade = add_layer(&mut document, &mut renderer, &mut history);
+    renderer.pixels().write_rect(floor, full(), &solid([0, 255, 0, 255]));
+    fill_rect(&mut renderer, shape, Rect::new(0, 0, SIZE / 2, SIZE), [255, 0, 0, 255]);
+    renderer.pixels().write_rect(shade, full(), &solid([255, 255, 255, 255]));
+    let mut props = document.layer(shade).unwrap().props.clone();
+    props.clip = true;
+    history.perform_props(shade, props, &mut document);
+
+    let flat = renderer.flatten(&document);
+    assert_eq!(pixel(&flat, 10, 10), [255, 255, 255, 255], "white only where the folder has paint");
+    assert_eq!(pixel(&flat, 200, 10), [0, 255, 0, 255]);
+
+    // A stroke on the layer two folders deep shows while it is being
+    // drawn, and the clipped layer follows the folder's new shape.
+    let dab = Dab { center: vec2(200.0, 128.0), radius: 20.0, flow: 1.0, hardness: 1.0 };
+    renderer.begin_stroke();
+    renderer.queue_dabs(&[dab]);
+    let preview = renderer.flatten_with(&document, Some((shape, dp_render::Preview::Stroke(BLUE))));
+    assert_eq!(pixel(&preview, 200, 128), [255, 255, 255, 255]);
+    assert_eq!(pixel(&preview, 200, 10), [0, 255, 0, 255]);
+    // A second frame of the same stroke reuses what is below the folder.
+    renderer.queue_dabs(&[Dab { center: vec2(200.0, 30.0), ..dab }]);
+    let preview = renderer.flatten_with(&document, Some((shape, dp_render::Preview::Stroke(BLUE))));
+    assert_eq!(pixel(&preview, 200, 30), [255, 255, 255, 255]);
+    assert_eq!(pixel(&preview, 240, 240), [0, 255, 0, 255]);
+}

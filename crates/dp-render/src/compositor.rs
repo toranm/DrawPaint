@@ -44,11 +44,20 @@ pub(crate) struct Blend<'a> {
     pub mode: BlendMode,
 }
 
-/// A layer together with the layers clipped to it, bottom first. The
-/// clipped layers are painted onto the base, confined to its paint, and the
-/// result is then blended as one with the base's opacity and mode.
+/// What a group shows before anything is clipped to it.
+pub(crate) enum Source<'a> {
+    Layer(&'a wgpu::TextureView),
+    /// A folder: its contents, bottom first, composited on their own.
+    Folder(Vec<Group<'a>>),
+}
+
+/// A layer or folder together with the layers clipped to it, bottom first.
+/// The clipped layers are painted onto the base, confined to its paint, and
+/// the result is then blended as one with the base's opacity and mode.
 pub(crate) struct Group<'a> {
-    pub base: Blend<'a>,
+    pub source: Source<'a>,
+    pub opacity: f32,
+    pub mode: BlendMode,
     pub clipped: Vec<Blend<'a>>,
 }
 
@@ -56,10 +65,14 @@ pub(crate) struct Group<'a> {
 ///
 /// Blend modes need to read what is below, which a render target cannot do
 /// with itself, so layers are accumulated back and forth between two
-/// textures; clipping groups are built the same way in a second pair.
+/// textures; clipping groups are built the same way in a second pair, and
+/// each level of folder nesting gets a pair of its own.
 pub(crate) struct LayerCompositor {
     size: (u32, u32),
     targets: [(wgpu::Texture, wgpu::TextureView); 2],
+    /// Accumulation pairs for folder contents, one per nesting level,
+    /// created the first time that level is needed.
+    folder_targets: Vec<[(wgpu::Texture, wgpu::TextureView); 2]>,
     group_targets: [(wgpu::Texture, wgpu::TextureView); 2],
     /// The composite of the layers below the one being worked on, kept
     /// between frames so they are not blended again for every frame.
@@ -82,6 +95,7 @@ impl LayerCompositor {
         Self {
             size,
             targets: [target("composite a"), target("composite b")],
+            folder_targets: Vec::new(),
             group_targets: [target("clip group a"), target("clip group b")],
             below: target("composite below"),
             pipeline: fullscreen_pipeline(
@@ -195,7 +209,7 @@ impl LayerCompositor {
                 wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
             ));
             for group in &groups[..split] {
-                current = self.blend_group(device, queue, encoder, group, current);
+                current = self.blend_group(device, queue, encoder, group, current, 0);
             }
             if kept.is_some() {
                 encoder.copy_texture_to_texture(
@@ -206,13 +220,51 @@ impl LayerCompositor {
             }
         }
         for group in &groups[split..] {
-            current = self.blend_group(device, queue, encoder, group, current);
+            current = self.blend_group(device, queue, encoder, group, current, 0);
         }
         self.result = current;
     }
 
-    /// Blends one group over `targets[current]` and returns the index of
-    /// the target now holding the result.
+    /// The accumulation pair for `level`: 0 is the whole picture, higher
+    /// levels are folders nested that deep.
+    fn pair(&self, level: usize) -> &[(wgpu::Texture, wgpu::TextureView); 2] {
+        if level == 0 {
+            &self.targets
+        } else {
+            &self.folder_targets[level - 1]
+        }
+    }
+
+    /// Composites a folder's contents over nothing and returns the view
+    /// holding the result.
+    fn composite_folder(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        groups: &[Group<'_>],
+        level: usize,
+    ) -> wgpu::TextureView {
+        while self.folder_targets.len() < level {
+            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+            let target = |label| create_texture(device, label, self.size, CANVAS_FORMAT, usage);
+            self.folder_targets.push([target("folder a"), target("folder b")]);
+        }
+        let mut current = 0;
+        drop(color_pass(
+            encoder,
+            "folder background",
+            &self.pair(level)[current].1,
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        ));
+        for group in groups {
+            current = self.blend_group(device, queue, encoder, group, current, level);
+        }
+        self.pair(level)[current].1.clone()
+    }
+
+    /// Blends one group over the `current` target of `level` and returns
+    /// the index of the target now holding the result.
     fn blend_group(
         &mut self,
         device: &wgpu::Device,
@@ -220,24 +272,29 @@ impl LayerCompositor {
         encoder: &mut wgpu::CommandEncoder,
         group: &Group<'_>,
         current: usize,
+        level: usize,
     ) -> usize {
+        let base = match &group.source {
+            Source::Layer(view) => (*view).clone(),
+            Source::Folder(contents) => self.composite_folder(device, queue, encoder, contents, level + 1),
+        };
         // Paint the clipped layers onto the base, one after another.
         let mut built: Option<usize> = None;
         for clipped in &group.clipped {
             let next = built.map_or(0, |index| 1 - index);
             let backdrop = match built {
                 Some(index) => self.group_targets[index].1.clone(),
-                None => group.base.view.clone(),
+                None => base.clone(),
             };
             let target = self.group_targets[next].1.clone();
             self.blend_into(device, queue, encoder, &target, &backdrop, *clipped, true);
             built = Some(next);
         }
-        let group_view = built.map(|index| self.group_targets[index].1.clone());
-        let layer = Blend { view: group_view.as_ref().unwrap_or(group.base.view), ..group.base };
+        let view = built.map_or(base, |index| self.group_targets[index].1.clone());
+        let layer = Blend { view: &view, opacity: group.opacity, mode: group.mode };
 
         let next = 1 - current;
-        let (target, backdrop) = (self.targets[next].1.clone(), self.targets[current].1.clone());
+        let (target, backdrop) = (self.pair(level)[next].1.clone(), self.pair(level)[current].1.clone());
         self.blend_into(device, queue, encoder, &target, &backdrop, layer, false);
         next
     }

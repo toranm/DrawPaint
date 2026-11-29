@@ -64,9 +64,12 @@ pub enum Edit {
     RemoveLayer {
         id: LayerId,
     },
+    /// Moves a layer, with its contents if it is a folder, to start at
+    /// position `to` of the list without it, inside `parent`.
     MoveLayer {
         id: LayerId,
         to: usize,
+        parent: Option<LayerId>,
     },
     SetProps {
         id: LayerId,
@@ -84,7 +87,8 @@ impl Edit {
     pub fn apply(self, doc: &mut Document, store: &mut dyn PixelStore) -> Option<Edit> {
         match self {
             Edit::Pixels { layer, snapshot } => {
-                doc.layer(layer)?;
+                // Folders have no pixels of their own.
+                doc.layer(layer).filter(|layer| !layer.is_folder())?;
                 let rect = snapshot.rect();
                 let current = Snapshot::new(rect, &store.read_rect(layer, rect));
                 store.write_rect(layer, rect, &snapshot.pixels());
@@ -94,28 +98,38 @@ impl Edit {
                 if doc.layer(layer.id).is_some() || !doc.can_add_layer() {
                     return None;
                 }
-                let id = layer.id;
-                store.create_layer(id);
-                if let Some(snapshot) = pixels {
-                    store.write_rect(id, snapshot.rect(), &snapshot.pixels());
+                let (id, is_folder) = (layer.id, layer.is_folder());
+                if !doc.insert(index, layer) {
+                    return None;
                 }
-                doc.insert(index, layer);
+                if !is_folder {
+                    store.create_layer(id);
+                    if let Some(snapshot) = pixels {
+                        store.write_rect(id, snapshot.rect(), &snapshot.pixels());
+                    }
+                }
                 Some(Edit::RemoveLayer { id })
             }
             Edit::RemoveLayer { id } => {
                 // Check first: the pixels must be saved before anything is removed.
-                if doc.layers().len() <= 1 || doc.layer(id).is_none() {
+                if !doc.can_remove(id) {
                     return None;
                 }
-                let full = Rect::from_size(doc.width(), doc.height());
-                let pixels = Snapshot::new(full, &store.read_rect(id, full));
+                let pixels = if doc.layer(id)?.is_folder() {
+                    None
+                } else {
+                    let full = Rect::from_size(doc.width(), doc.height());
+                    Some(Snapshot::new(full, &store.read_rect(id, full)))
+                };
                 let (index, layer) = doc.remove(id)?;
-                store.delete_layer(id);
-                Some(Edit::InsertLayer { index, layer, pixels: Some(pixels) })
+                if pixels.is_some() {
+                    store.delete_layer(id);
+                }
+                Some(Edit::InsertLayer { index, layer, pixels })
             }
-            Edit::MoveLayer { id, to } => {
-                let from = doc.move_layer(id, to)?;
-                Some(Edit::MoveLayer { id, to: from })
+            Edit::MoveLayer { id, to, parent } => {
+                let (from, old_parent) = doc.move_layer(id, to, parent)?;
+                Some(Edit::MoveLayer { id, to: from, parent: old_parent })
             }
             Edit::SetProps { id, props } => {
                 let current = doc.props_mut(id)?;
@@ -383,7 +397,7 @@ mod tests {
         let b = doc.new_layer();
         let b_id = b.id;
         history.perform(Edit::InsertLayer { index: 1, layer: b, pixels: None }, &mut doc, &mut store);
-        history.perform(Edit::MoveLayer { id: a, to: 1 }, &mut doc, &mut store);
+        history.perform(Edit::MoveLayer { id: a, to: 1, parent: None }, &mut doc, &mut store);
         assert_eq!(doc.layers().iter().map(|l| l.id).collect::<Vec<_>>(), vec![b_id, a]);
         history.undo(&mut doc, &mut store);
         assert_eq!(doc.layers().iter().map(|l| l.id).collect::<Vec<_>>(), vec![a, b_id]);
@@ -475,6 +489,43 @@ mod tests {
         let ghost = LayerId(999);
         let snapshot = Snapshot::new(Rect::new(0, 0, 1, 1), &[0; 4]);
         assert!(Edit::Pixels { layer: ghost, snapshot }.apply(&mut doc, &mut store).is_none());
-        assert!(Edit::MoveLayer { id: ghost, to: 0 }.apply(&mut doc, &mut store).is_none());
+        assert!(Edit::MoveLayer { id: ghost, to: 0, parent: None }.apply(&mut doc, &mut store).is_none());
+    }
+
+    #[test]
+    fn folders_are_inserted_filled_and_removed() {
+        let (mut doc, mut store, mut history) = setup();
+        let bottom = doc.active();
+        let folder = doc.new_folder();
+        let folder_id = folder.id;
+        assert!(history.perform(
+            Edit::InsertLayer { index: 1, layer: folder, pixels: None },
+            &mut doc,
+            &mut store
+        ));
+        assert!(!store.layers.contains_key(&folder_id), "a folder has no pixels");
+
+        // Move the layer into the folder and back out by undoing.
+        let into = Edit::MoveLayer { id: bottom, to: 0, parent: Some(folder_id) };
+        // Without another pixel layer the move is fine: nothing is removed.
+        assert!(history.perform(into, &mut doc, &mut store));
+        assert_eq!(doc.layer(bottom).unwrap().parent, Some(folder_id));
+        assert_eq!(doc.layers().iter().map(|l| l.id).collect::<Vec<_>>(), vec![bottom, folder_id]);
+        history.undo(&mut doc, &mut store);
+        assert_eq!(doc.layer(bottom).unwrap().parent, None);
+
+        // A folder with contents cannot be removed; an empty one can, and
+        // comes back on undo.
+        history.redo(&mut doc, &mut store);
+        assert!(!history.perform(Edit::RemoveLayer { id: folder_id }, &mut doc, &mut store));
+        history.undo(&mut doc, &mut store);
+        assert!(history.perform(Edit::RemoveLayer { id: folder_id }, &mut doc, &mut store));
+        assert_eq!(doc.layers().len(), 1);
+        history.undo(&mut doc, &mut store);
+        assert!(doc.layer(folder_id).unwrap().is_folder());
+
+        // Pixel edits aimed at a folder are ignored.
+        let snapshot = Snapshot::new(Rect::new(0, 0, 1, 1), &[1; 4]);
+        assert!(Edit::Pixels { layer: folder_id, snapshot }.apply(&mut doc, &mut store).is_none());
     }
 }

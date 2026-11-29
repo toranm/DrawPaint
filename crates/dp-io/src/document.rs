@@ -17,10 +17,18 @@ pub const DOCUMENT_EXTENSION: &str = "dpaint";
 
 const FORMAT_NAME: &str = "drawpaint";
 /// Version 2 added the `alpha_lock` and `clip` layer properties and more
-/// blend modes. Version 1 files load with those properties off.
-const FORMAT_VERSION: u32 = 2;
+/// blend modes; version 3 added layer folders (`kind` and `parent`) and the
+/// thumbnail. Older files load with those absent.
+const FORMAT_VERSION: u32 = 3;
 const MANIFEST_PATH: &str = "manifest.json";
 const MERGED_PATH: &str = "merged.png";
+const THUMBNAIL_PATH: &str = "thumbnail.png";
+/// Longest side of the stored thumbnail, in pixels.
+const THUMBNAIL_SIDE: u32 = 256;
+/// Documents without a thumbnail get one made from their merged image, but
+/// only up to this side: decoding a huge image just for a preview is not
+/// worth it.
+const MAX_MERGED_SIDE_FOR_THUMBNAIL: u32 = 4096;
 /// A manifest is a few kilobytes; anything far beyond that is not ours.
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -87,7 +95,8 @@ pub fn save_document(
         zip.start_file(MANIFEST_PATH, deflated)?;
         serde_json::to_writer_pretty(&mut zip, &manifest)?;
 
-        for layer in document.layers() {
+        // Folders have no pixels of their own.
+        for layer in document.layers().iter().filter(|layer| !layer.is_folder()) {
             let pixels = layer_pixels(layer.id);
             check_buffer(width, height, &pixels)?;
             zip.start_file(layer_path(layer.id), deflated)?;
@@ -105,6 +114,15 @@ pub fn save_document(
             image::ExtendedColorType::Rgba8,
             image::ImageFormat::Png,
         )?;
+        zip.write_all(&png)?;
+
+        // A small picture of the document for file lists and galleries.
+        zip.start_file(THUMBNAIL_PATH, stored)?;
+        let picture = image::RgbaImage::from_raw(width, height, merged.to_vec()).expect("size was checked");
+        let (thumb_width, thumb_height) = fit_within(width, height, THUMBNAIL_SIDE);
+        let thumbnail = image::imageops::thumbnail(&picture, thumb_width, thumb_height);
+        let mut png = Vec::new();
+        thumbnail.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
         zip.write_all(&png)?;
 
         // JPEG frames are already compressed too.
@@ -166,7 +184,7 @@ pub fn load_document(path: &Path, max_side: u32) -> Result<LoadedDocument, IoErr
 
     let expected = width as usize * height as usize * 4;
     let mut pixels = Vec::with_capacity(document.layers().len());
-    for layer in document.layers() {
+    for layer in document.layers().iter().filter(|layer| !layer.is_folder()) {
         let name = layer_path(layer.id);
         let entry =
             zip.by_name(&name).map_err(|_| IoError::Corrupt(format!("layer data {name} is missing")))?;
@@ -180,6 +198,59 @@ pub fn load_document(path: &Path, max_side: u32) -> Result<LoadedDocument, IoErr
         pixels.push((layer.id, data));
     }
     Ok(LoadedDocument { document, layers: pixels })
+}
+
+/// The size of a `width` x `height` picture scaled down, keeping its shape,
+/// so that neither side exceeds `max_side`. Small pictures are not enlarged.
+fn fit_within(width: u32, height: u32, max_side: u32) -> (u32, u32) {
+    let longest = width.max(height).max(1);
+    if longest <= max_side {
+        return (width.max(1), height.max(1));
+    }
+    let scale = |side: u32| (u64::from(side) * u64::from(max_side) / u64::from(longest)).max(1) as u32;
+    (scale(width), scale(height))
+}
+
+/// A small picture of a saved document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Thumbnail {
+    pub width: u32,
+    pub height: u32,
+    /// Opaque RGBA8.
+    pub pixels: Vec<u8>,
+}
+
+/// Reads the thumbnail of the document at `path` without loading the
+/// document. Older files without one get it from their merged image.
+/// `None` if the file has no usable preview.
+pub fn read_thumbnail(path: &Path) -> Result<Option<Thumbnail>, IoError> {
+    let mut zip = ZipArchive::new(File::open(path)?)?;
+    let mut read = |name: &str, limit: u64| -> Result<Option<Vec<u8>>, IoError> {
+        let Ok(entry) = zip.by_name(name) else { return Ok(None) };
+        let mut data = Vec::new();
+        entry.take(limit).read_to_end(&mut data)?;
+        Ok(Some(data))
+    };
+    let picture = if let Some(png) = read(THUMBNAIL_PATH, MAX_MANIFEST_BYTES)? {
+        image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.into_rgba8()
+    } else if let Some(png) = read(MERGED_PATH, 256 * 1024 * 1024)? {
+        let reader = image::ImageReader::with_format(std::io::Cursor::new(&png), image::ImageFormat::Png);
+        let (width, height) = reader.into_dimensions()?;
+        if width.max(height) > MAX_MERGED_SIDE_FOR_THUMBNAIL {
+            return Ok(None);
+        }
+        image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.into_rgba8()
+    } else {
+        return Ok(None);
+    };
+    // Whatever the file says, never hand back more than a thumbnail.
+    let (width, height) = fit_within(picture.width(), picture.height(), THUMBNAIL_SIDE);
+    let picture = if (width, height) == picture.dimensions() {
+        picture
+    } else {
+        image::imageops::thumbnail(&picture, width, height)
+    };
+    Ok(Some(Thumbnail { width: picture.width(), height: picture.height(), pixels: picture.into_raw() }))
 }
 
 #[cfg(test)]
@@ -389,5 +460,101 @@ mod tests {
         assert_eq!(crate::timelapse::extract_timelapse(&path, &empty).unwrap(), 0);
         assert!(!empty.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn folders_round_trip_without_pixel_data() {
+        let path = temp("folders");
+        let mut document = Document::new(W, H).unwrap();
+        let mut history = History::new(usize::MAX);
+        let layer = document.active();
+        let folder = document.new_folder();
+        let folder_id = folder.id;
+        history.perform(
+            Edit::InsertLayer { index: 1, layer: folder, pixels: None },
+            &mut document,
+            &mut NullStore,
+        );
+        history.perform(
+            Edit::MoveLayer { id: layer, to: 0, parent: Some(folder_id) },
+            &mut document,
+            &mut NullStore,
+        );
+        document.set_active(layer);
+
+        let mut asked = Vec::new();
+        save_document(
+            &path,
+            &document,
+            |id| {
+                asked.push(id);
+                vec![7; BYTES]
+            },
+            &[255; BYTES],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(asked, vec![layer], "no pixels are asked for a folder");
+
+        let loaded = load_document(&path, 4096).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(loaded.document, document);
+        assert_eq!(loaded.layers.len(), 1);
+        assert_eq!(loaded.document.layer(layer).unwrap().parent, Some(folder_id));
+    }
+
+    #[test]
+    fn broken_folder_structure_is_rejected() {
+        let path = temp("bad-folders");
+        // Layer 1 claims a folder that does not exist.
+        let manifest = format!(
+            r#"{{"format":"drawpaint","version":3,"width":{W},"height":{H},
+                "background":[1,1,1],"active_layer":1,
+                "layers":[{{"id":1,"name":"a","visible":true,"opacity":1,"blend":"normal","parent":9}}]}}"#
+        );
+        write_zip(&path, &[(MANIFEST_PATH, manifest.as_bytes()), ("layers/1.rgba", &[0; BYTES])]);
+        let error = load_document(&path, 4096).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(error, IoError::Document(dp_core::DocumentError::BadLayerTree(_))), "{error}");
+    }
+
+    #[test]
+    fn thumbnails_are_small_and_older_files_still_have_one() {
+        let path = temp("thumbnail");
+        // A wide document: 600 x 150, left half red, right half blue.
+        let (width, height) = (600u32, 150u32);
+        let document = Document::new(width, height).unwrap();
+        let merged: Vec<u8> = (0..height)
+            .flat_map(|_| {
+                (0..width).flat_map(|x| if x < width / 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] })
+            })
+            .collect();
+        let bytes = (width * height * 4) as usize;
+        save_document(&path, &document, |_| vec![0; bytes], &merged, &[]).unwrap();
+
+        let thumbnail = read_thumbnail(&path).unwrap().unwrap();
+        assert_eq!((thumbnail.width, thumbnail.height), (256, 64));
+        assert_eq!(thumbnail.pixels[..4], [255, 0, 0, 255]);
+        assert_eq!(thumbnail.pixels[(255 * 4)..(256 * 4)], [0, 0, 255, 255]);
+
+        // A file from before thumbnails existed: only the merged image.
+        let mut png = Vec::new();
+        image::write_buffer_with_format(
+            &mut std::io::Cursor::new(&mut png),
+            &merged,
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        write_zip(&path, &[(MERGED_PATH, &png)]);
+        let fallback = read_thumbnail(&path).unwrap().unwrap();
+        assert_eq!((fallback.width, fallback.height), (256, 64));
+
+        // Nothing to show.
+        write_zip(&path, &[("other.txt", b"x")]);
+        assert_eq!(read_thumbnail(&path).unwrap(), None);
+        std::fs::remove_file(&path).unwrap();
     }
 }
