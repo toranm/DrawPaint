@@ -10,7 +10,7 @@ mod dialogs;
 mod panels;
 
 use dp_brush::{BrushLibrary, BrushParams};
-use dp_core::{Document, Filter, Guides, LayerId, LayerProps, ShapeKind};
+use dp_core::{Document, Filter, Guides, LayerId, LayerProps, Palette, ShapeKind};
 use dp_input::DeviceKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -82,6 +82,16 @@ pub struct UiState {
     pub brush_name: String,
     /// Straight sRGB-encoded paint colour.
     pub color: [f32; 3],
+    /// The user's colour swatches.
+    pub palette: Palette,
+    /// The palette changed and has not been written to disk yet.
+    pub palette_dirty: bool,
+    /// Colours painted with lately, most recent first.
+    pub recent_colors: Vec<[u8; 3]>,
+    /// The reference image window is showing.
+    pub reference_open: bool,
+    /// Magnification of the reference image.
+    pub reference_zoom: f32,
     pub flood: FloodSettings,
     /// Gradients spread in circles from the start point instead of along
     /// the dragged line.
@@ -107,6 +117,11 @@ impl Default for UiState {
             preset: 0,
             brush_name: String::new(),
             color: [0.1, 0.1, 0.1],
+            palette: Palette::default(),
+            palette_dirty: false,
+            recent_colors: Vec::new(),
+            reference_open: false,
+            reference_zoom: 1.0,
             flood: FloodSettings::default(),
             radial_gradient: false,
             shape: ShapeKind::default(),
@@ -124,6 +139,26 @@ impl UiState {
             self.tool = Tool::Brush;
             self.preset = index;
             self.brush = preset.params;
+        }
+    }
+
+    /// The paint colour as 8-bit channels.
+    pub fn color_bytes(&self) -> [u8; 3] {
+        self.color.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)
+    }
+
+    pub fn set_color_bytes(&mut self, color: [u8; 3]) {
+        self.color = color.map(|c| f32::from(c) / 255.0);
+    }
+
+    /// Remembers that the current colour was painted with.
+    pub fn note_color_used(&mut self) {
+        const KEPT: usize = 12;
+        let color = self.color_bytes();
+        if self.recent_colors.first() != Some(&color) {
+            self.recent_colors.retain(|other| *other != color);
+            self.recent_colors.insert(0, color);
+            self.recent_colors.truncate(KEPT);
         }
     }
 
@@ -165,6 +200,29 @@ pub struct GalleryItem<'a> {
     pub thumbnail: Option<(egui::TextureId, [f32; 2])>,
 }
 
+/// The picture shown in the reference window.
+#[derive(Debug, Clone, Copy)]
+pub struct ReferenceImage<'a> {
+    pub texture: egui::TextureId,
+    /// Width and height in pixels.
+    pub size: [u32; 2],
+    /// Straight RGBA8, for picking colours from it.
+    pub pixels: &'a [u8],
+}
+
+impl ReferenceImage<'_> {
+    /// The colour at a position given as fractions of the width and height.
+    pub fn color_at(&self, at: egui::Vec2) -> Option<[u8; 3]> {
+        if !(0.0..1.0).contains(&at.x) || !(0.0..1.0).contains(&at.y) {
+            return None;
+        }
+        let [width, height] = self.size.map(|side| side as usize);
+        let (x, y) = ((at.x * width as f32) as usize, (at.y * height as f32) as usize);
+        let [r, g, b, _] = self.pixels.get((y * width + x) * 4..)?.first_chunk()?;
+        Some([*r, *g, *b])
+    }
+}
+
 /// State of the timelapse recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimelapseInfo {
@@ -195,6 +253,8 @@ pub struct Frame<'a> {
     pub can_paste: bool,
     /// Recently used drawings, most recent first.
     pub gallery: &'a [GalleryItem<'a>],
+    /// The reference image, if one is loaded.
+    pub reference: Option<ReferenceImage<'a>>,
     /// `None` when timelapse recording is unavailable.
     pub timelapse: Option<TimelapseInfo>,
     /// A long task running in the background, named for the status bar.
@@ -250,6 +310,12 @@ pub enum Action {
         props: LayerProps,
         finished: bool,
     },
+    /// Chooses the image shown in the reference window.
+    OpenReference,
+    /// Replaces the palette with one read from a file.
+    ImportPalette,
+    /// Writes the palette to a file.
+    ExportPalette,
     /// Adds the brushes of a brush file to the library.
     ImportBrushes,
     /// Writes the brush at this position of the library to a brush file.
@@ -312,6 +378,60 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>) -> UiOutp
     panels::menu_bar(ui, state, frame, &mut actions);
     panels::tool_panel(ui, state, frame, &mut actions);
     panels::layer_panel(ui, frame, &mut actions);
+    panels::reference_window(ui.ctx(), state, frame, &mut actions);
     dialogs::show(ui.ctx(), state, frame, &mut actions);
     UiOutput { canvas_rect: ui.available_rect_before_wrap(), actions }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_colours_keep_the_latest_first_without_repeats() {
+        let mut state = UiState::default();
+        for color in [[1, 1, 1], [2, 2, 2], [1, 1, 1], [1, 1, 1]] {
+            state.set_color_bytes(color);
+            assert_eq!(state.color_bytes(), color);
+            state.note_color_used();
+        }
+        assert_eq!(state.recent_colors, vec![[1, 1, 1], [2, 2, 2]]);
+        for value in 0..40 {
+            state.set_color_bytes([value, 0, 0]);
+            state.note_color_used();
+        }
+        assert_eq!(state.recent_colors.len(), 12);
+        assert_eq!(state.recent_colors[0], [39, 0, 0]);
+    }
+
+    #[test]
+    fn reference_image_gives_the_colour_under_a_point() {
+        // Two pixels side by side: red, then blue.
+        let pixels = [255, 0, 0, 255, 0, 0, 255, 255];
+        let reference = ReferenceImage { texture: egui::TextureId::default(), size: [2, 1], pixels: &pixels };
+        assert_eq!(reference.color_at(egui::vec2(0.2, 0.5)), Some([255, 0, 0]));
+        assert_eq!(reference.color_at(egui::vec2(0.99, 0.0)), Some([0, 0, 255]));
+        assert_eq!(reference.color_at(egui::vec2(1.0, 0.5)), None);
+        assert_eq!(reference.color_at(egui::vec2(-0.1, 0.5)), None);
+    }
+
+    #[test]
+    fn saving_and_deleting_brushes_marks_the_library_for_storing() {
+        let mut state = UiState::default();
+        let builtin = state.library.presets().len();
+        state.brush.size = 123.0;
+        state.brush_name = "Grande".to_owned();
+        state.save_brush();
+        assert!(state.library_dirty && state.brush_name.is_empty());
+        assert_eq!(state.preset, builtin);
+        state.library_dirty = false;
+        state.select_preset(0);
+        state.delete_brush();
+        assert!(!state.library_dirty, "built-in brushes stay");
+        state.select_preset(builtin);
+        assert_eq!(state.brush.size, 123.0);
+        state.delete_brush();
+        assert!(state.library_dirty);
+        assert_eq!(state.library.presets().len(), builtin);
+    }
 }

@@ -93,6 +93,11 @@ pub(crate) fn menu_bar(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>
                 menu_item(ui, actions, "Ajustar a la ventana", "Ctrl+0", Action::FitView);
                 menu_item(ui, actions, "Tamaño real", "Ctrl+1", Action::ActualSize);
                 menu_item(ui, actions, "Enderezar", "", Action::ResetRotation);
+                ui.separator();
+                if frame.reference.is_some() {
+                    ui.checkbox(&mut state.reference_open, "Ventana de referencia");
+                }
+                menu_item(ui, actions, "Abrir imagen de referencia…", "", Action::OpenReference);
             });
             ui.separator();
             if ui.add_enabled(frame.can_undo, Button::new("Deshacer")).on_hover_text("Ctrl+Z").clicked() {
@@ -252,12 +257,13 @@ pub(crate) fn tool_panel(
 
             ui.separator();
             ui.heading("Color");
-            let [r, g, b] = state.color.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+            let [r, g, b] = state.color_bytes();
             let mut color = egui::Color32::from_rgb(r, g, b);
             let alpha = egui::color_picker::Alpha::Opaque;
             if egui::color_picker::color_picker_color32(ui, &mut color, alpha) {
-                state.color = [color.r(), color.g(), color.b()].map(|c| f32::from(c) / 255.0);
+                state.set_color_bytes([color.r(), color.g(), color.b()]);
             }
+            palette(ui, state, actions);
 
             ui.separator();
             match state.tool {
@@ -377,6 +383,121 @@ fn brush_settings(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<Acti
     ui.add(percent_slider(&mut brush.stabilizer, "Estabilizador"));
     ui.checkbox(&mut brush.erase, "Borrar");
     ui.collapsing("Editor de pincel", |ui| brush_editor(ui, state, actions));
+}
+
+/// Side of a colour swatch, in points.
+const SWATCH: f32 = 18.0;
+
+/// A clickable square of `color`.
+fn swatch(ui: &mut egui::Ui, [r, g, b]: [u8; 3], selected: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(SWATCH, SWATCH), egui::Sense::click());
+    let border = if selected { egui::Color32::WHITE } else { egui::Color32::from_gray(70) };
+    ui.painter().rect_filled(rect, 3.0, egui::Color32::from_rgb(r, g, b));
+    ui.painter().rect_stroke(rect, 3.0, (1.0, border), egui::StrokeKind::Inside);
+    response.on_hover_text(format!("#{r:02x}{g:02x}{b:02x}"))
+}
+
+/// The colours used lately and the user's palette.
+fn palette(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<Action>) {
+    let current = state.color_bytes();
+    let spacing = egui::vec2(3.0, 3.0);
+    if !state.recent_colors.is_empty() {
+        ui.weak("Recientes");
+        let mut chosen = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = spacing;
+            for color in &state.recent_colors {
+                if swatch(ui, *color, *color == current).clicked() {
+                    chosen = Some(*color);
+                }
+            }
+        });
+        if let Some(color) = chosen {
+            state.set_color_bytes(color);
+        }
+    }
+    ui.collapsing("Paleta", |ui| {
+        let (mut chosen, mut removed) = (None, None);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = spacing;
+            for (index, color) in state.palette.colors().iter().enumerate() {
+                let response = swatch(ui, *color, *color == current);
+                if response.clicked() {
+                    chosen = Some(*color);
+                }
+                if response.secondary_clicked() {
+                    removed = Some(index);
+                }
+            }
+        });
+        if let Some(color) = chosen {
+            state.set_color_bytes(color);
+        }
+        if removed.is_some_and(|index| state.palette.remove(index)) {
+            state.palette_dirty = true;
+        }
+        ui.weak("Clic: usar. Clic derecho: quitar.");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Añadir color").clicked() && state.palette.add(current) {
+                state.palette_dirty = true;
+            }
+            if ui.button("Importar…").on_hover_text("Lee una paleta de GIMP (.gpl).").clicked() {
+                actions.push(Action::ImportPalette);
+            }
+            if ui.button("Exportar…").clicked() {
+                actions.push(Action::ExportPalette);
+            }
+        });
+    });
+}
+
+/// Zoom levels the reference window offers.
+const REFERENCE_ZOOM: std::ops::RangeInclusive<f32> = 0.05..=8.0;
+
+/// A floating window with a picture to look at while drawing.
+pub(crate) fn reference_window(
+    ctx: &egui::Context,
+    state: &mut UiState,
+    frame: &Frame<'_>,
+    actions: &mut Vec<Action>,
+) {
+    let Some(reference) = frame.reference else { return };
+    let mut open = state.reference_open;
+    let size = egui::vec2(reference.size[0] as f32, reference.size[1] as f32);
+    egui::Window::new("Referencia")
+        .open(&mut open)
+        .default_size([320.0, 360.0])
+        .min_size([160.0, 160.0])
+        .default_pos([300.0, 80.0])
+        .show(ctx, |ui| {
+            let mut fit = false;
+            ui.horizontal(|ui| {
+                let zoom = Slider::new(&mut state.reference_zoom, REFERENCE_ZOOM).logarithmic(true);
+                ui.add(zoom.custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
+                fit = ui.button("Ajustar").on_hover_text("Muestra la imagen entera.").clicked();
+                if ui.button("Cambiar…").clicked() {
+                    actions.push(Action::OpenReference);
+                }
+            });
+            ui.weak("Clic en la imagen: tomar color.");
+            egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+                if fit {
+                    let room = ui.available_size();
+                    let zoom = (room.x / size.x).min(room.y / size.y);
+                    state.reference_zoom = zoom.clamp(*REFERENCE_ZOOM.start(), *REFERENCE_ZOOM.end());
+                }
+                let shown = size * state.reference_zoom;
+                let image = egui::Image::new((reference.texture, shown)).sense(egui::Sense::click());
+                let response = ui.add(image);
+                let picked = response.interact_pointer_pos().filter(|_| response.clicked());
+                if let Some(color) =
+                    picked.and_then(|pos| reference.color_at((pos - response.rect.min) / shown))
+                {
+                    state.set_color_bytes(color);
+                }
+            });
+        });
+    state.reference_open = open;
 }
 
 fn kind_name(kind: BrushKind) -> &'static str {

@@ -719,6 +719,7 @@ impl Session {
             transforming: self.transform.is_some(),
             filter: self.filter.map(|(_, filter)| filter),
             can_paste: self.clipboard.is_some(),
+            reference: None,
             recovery: self.recovery.as_ref().map(|(_, description)| description.as_str()),
             timelapse: self
                 .timelapse
@@ -957,9 +958,10 @@ impl Session {
 
     /// Starts a stroke at `pos`. With `shape`, the stroke outlines it
     /// instead of following the pointer.
-    fn begin_stroke(&mut self, pos: Vec2, sample: &PointerSample, ui: &UiState, shape: Option<Shape>) {
+    fn begin_stroke(&mut self, pos: Vec2, sample: &PointerSample, ui: &mut UiState, shape: Option<Shape>) {
         self.finish_stroke();
         let Some(layer) = self.paintable_layer() else { return };
+        ui.note_color_used();
         // The eraser end of the pen always erases, whatever the brush is.
         let erasing = sample.device == DeviceKind::Eraser;
         let style = StrokeStyle {
@@ -1303,10 +1305,11 @@ impl Session {
         Mask::flood(&reference, bounds.width, bounds.height, seed, settings.tolerance)
     }
 
-    fn fill(&mut self, pos: Vec2, ui: &UiState) {
+    fn fill(&mut self, pos: Vec2, ui: &mut UiState) {
         self.finish_stroke();
         let Some(seed) = self.pixel_at(pos) else { return };
         let Some(layer) = self.paintable_layer() else { return };
+        ui.note_color_used();
         let mut area = self.flood(seed, ui.flood);
         area.grow(ui.flood.grow);
         if let Some(selection) = self.document.selection() {
@@ -1769,7 +1772,11 @@ impl Session {
             }
             // The brush library belongs to the application, which handles
             // these before they get here.
-            Action::ImportBrushes | Action::ExportBrush(_) => false,
+            Action::ImportBrushes
+            | Action::ExportBrush(_)
+            | Action::OpenReference
+            | Action::ImportPalette
+            | Action::ExportPalette => false,
         };
         if changed {
             self.mark_modified();

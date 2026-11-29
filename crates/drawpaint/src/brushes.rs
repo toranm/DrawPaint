@@ -21,7 +21,7 @@ pub fn import(library: &mut BrushLibrary, path: &Path) -> anyhow::Result<Option<
 }
 
 /// Writes `contents` to `path` so that a failure leaves the previous file.
-fn write_atomically(path: &Path, contents: &str) -> anyhow::Result<()> {
+pub fn write_atomically(path: &Path, contents: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }

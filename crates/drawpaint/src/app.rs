@@ -73,6 +73,51 @@ impl ApplicationHandler for App {
     }
 }
 
+/// Largest side of a reference image. It is only looked at, so there is no
+/// point in holding more than a screen can show.
+const REFERENCE_MAX_SIDE: u32 = 8192;
+/// Largest palette file read. Real ones are a few kilobytes.
+const MAX_PALETTE_BYTES: u64 = 1024 * 1024;
+
+/// The picture shown in the reference window.
+struct Reference {
+    texture: egui::TextureHandle,
+    size: [u32; 2],
+    /// Straight RGBA8.
+    pixels: Vec<u8>,
+}
+
+impl Reference {
+    fn load(ctx: &egui::Context, path: &std::path::Path, max_side: u32) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+        let image =
+            dp_io::import_image(path, max_side).with_context(|| format!("open {}", path.display()))?;
+        let size = [image.width, image.height];
+        let color_image =
+            egui::ColorImage::from_rgba_premultiplied([size[0] as usize, size[1] as usize], &image.pixels);
+        let texture = ctx.load_texture("reference", color_image, egui::TextureOptions::LINEAR);
+        // Colours are picked from the straight values.
+        let mut pixels = image.pixels;
+        for pixel in pixels.chunks_exact_mut(4) {
+            let alpha = u32::from(pixel[3]);
+            if alpha > 0 && alpha < 255 {
+                for channel in &mut pixel[..3] {
+                    *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+                }
+            }
+        }
+        Ok(Self { texture, size, pixels })
+    }
+}
+
+fn read_palette(path: &std::path::Path) -> anyhow::Result<dp_core::Palette> {
+    use anyhow::Context as _;
+    let size = std::fs::metadata(path).with_context(|| format!("read {}", path.display()))?.len();
+    anyhow::ensure!(size <= MAX_PALETTE_BYTES, "{} is too large to be a palette", path.display());
+    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    dp_core::Palette::from_gpl(&text).with_context(|| format!("{} is not a GIMP palette", path.display()))
+}
+
 /// A recent drawing as the gallery shows it.
 struct GalleryEntry {
     path: std::path::PathBuf,
@@ -96,6 +141,9 @@ struct State {
     ui: UiState,
     /// Where the user's brushes are kept between runs.
     brushes_file: Option<std::path::PathBuf>,
+    /// Where the user's palette is kept between runs.
+    palette_file: Option<std::path::PathBuf>,
+    reference: Option<Reference>,
     gallery: Vec<GalleryEntry>,
     /// Canvas area in physical pixels, from the last UI pass.
     canvas_rect: egui::Rect,
@@ -151,6 +199,11 @@ impl State {
         if let Some(file) = &brushes_file {
             crate::brushes::load(&mut ui.library, file);
         }
+        let palette_file = crate::autosave::data_dir().map(|dir| dir.join("palette.gpl"));
+        let saved_palette = palette_file.as_ref().and_then(|file| std::fs::read_to_string(file).ok());
+        if let Some(palette) = saved_palette.and_then(|text| dp_core::Palette::from_gpl(&text)) {
+            ui.palette = palette;
+        }
         match crate::autosave::default_dir() {
             Some(dir) => session.enable_autosave(&dir),
             None => tracing::warn!("no user data folder found; recovery copies are disabled"),
@@ -169,6 +222,8 @@ impl State {
             session,
             ui,
             brushes_file,
+            palette_file,
+            reference: None,
             gallery: Vec::new(),
             canvas_rect: egui::Rect::NOTHING,
             title: String::new(),
@@ -416,6 +471,50 @@ impl State {
         self.window.request_redraw();
     }
 
+    /// Asks for an image and shows it in the reference window.
+    fn open_reference(&mut self) {
+        let dialog = rfd::FileDialog::new().add_filter("Imágenes", &["png", "jpg", "jpeg", "gif"]);
+        let Some(path) = dialog.pick_file() else { return };
+        let max_side = self.gpu.device.limits().max_texture_dimension_2d.min(REFERENCE_MAX_SIDE);
+        let loaded = Reference::load(&self.egui_ctx, &path, max_side);
+        if let Some(reference) = self.session.report_outcome(loaded) {
+            self.reference = Some(reference);
+            self.ui.reference_open = true;
+        }
+    }
+
+    fn import_palette(&mut self) {
+        let dialog = rfd::FileDialog::new().add_filter("Paleta de GIMP", &["gpl"]);
+        let Some(path) = dialog.pick_file() else { return };
+        let palette = read_palette(&path);
+        if let Some(palette) = self.session.report_outcome(palette) {
+            self.ui.palette = palette;
+            self.ui.palette_dirty = true;
+        }
+    }
+
+    fn export_palette(&mut self) {
+        let dialog =
+            rfd::FileDialog::new().add_filter("Paleta de GIMP", &["gpl"]).set_file_name("Paleta.gpl");
+        let Some(mut path) = dialog.save_file() else { return };
+        if path.extension().is_none() {
+            path.set_extension("gpl");
+        }
+        let name = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("DrawPaint").to_owned();
+        let written = crate::brushes::write_atomically(&path, &self.ui.palette.to_gpl(&name));
+        self.session.report_outcome(written);
+    }
+
+    /// Writes the palette to disk when it has changed.
+    fn store_palette(&mut self) {
+        if !std::mem::take(&mut self.ui.palette_dirty) {
+            return;
+        }
+        let Some(file) = &self.palette_file else { return };
+        let stored = crate::brushes::write_atomically(file, &self.ui.palette.to_gpl("DrawPaint"));
+        self.session.report_outcome(stored);
+    }
+
     fn import_brushes(&mut self) {
         let dialog = rfd::FileDialog::new().add_filter("Pinceles de DrawPaint", &[crate::brushes::EXTENSION]);
         let Some(path) = dialog.pick_file() else { return };
@@ -503,6 +602,11 @@ impl State {
                 .collect();
             let mut frame = self.session.frame(pointer_info, max_side);
             frame.gallery = &gallery;
+            frame.reference = self.reference.as_ref().map(|reference| dp_ui::ReferenceImage {
+                texture: reference.texture.id(),
+                size: reference.size,
+                pixels: &reference.pixels,
+            });
             ui_output = Some(dp_ui::show(ui, &mut self.ui, &frame));
             // Overlays stay on the canvas area: guide lines reach far past it.
             let canvas_area = ui_output.as_ref().map_or(egui::Rect::EVERYTHING, |output| output.canvas_rect);
@@ -583,12 +687,16 @@ impl State {
             for action in output.actions {
                 match action {
                     dp_ui::Action::ImportBrushes => self.import_brushes(),
+                    dp_ui::Action::OpenReference => self.open_reference(),
+                    dp_ui::Action::ImportPalette => self.import_palette(),
+                    dp_ui::Action::ExportPalette => self.export_palette(),
                     dp_ui::Action::ExportBrush(index) => self.export_brush(index),
                     action => self.session.apply(action, self.canvas_rect),
                 }
             }
         }
         self.store_brushes();
+        self.store_palette();
         self.session.fit_if_pending(self.canvas_rect);
         let title = self.session.window_title();
         if title != self.title {

@@ -7,6 +7,7 @@ mod geometry;
 pub mod guides;
 pub mod history;
 mod mask;
+pub mod palette;
 mod shape;
 pub mod view;
 
@@ -16,5 +17,6 @@ pub use geometry::Rect;
 pub use guides::{Guides, Ruler, RulerKind, Symmetry, SymmetryKind};
 pub use history::{Edit, History, PixelStore, Snapshot};
 pub use mask::{painted_bounds, Mask};
+pub use palette::Palette;
 pub use shape::{Shape, ShapeKind};
 pub use view::ViewTransform;
