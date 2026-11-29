@@ -60,6 +60,23 @@ pub(crate) fn menu_bar(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>
                 }
                 menu_item(ui, actions, "Invertir", "Ctrl+Mayús+I", Action::InvertSelection);
             });
+            if let Some(timelapse) = frame.timelapse {
+                ui.menu_button("Timelapse", |ui| {
+                    let mut recording = timelapse.recording;
+                    if ui.checkbox(&mut recording, "Grabar").changed() {
+                        actions.push(Action::SetTimelapseRecording(recording));
+                    }
+                    ui.weak(format!("{} fotogramas", timelapse.frames));
+                    ui.separator();
+                    let has_frames = timelapse.frames > 0 && frame.busy.is_none();
+                    if ui.add_enabled(has_frames, Button::new("Exportar GIF…")).clicked() {
+                        actions.push(Action::ExportTimelapseGif);
+                    }
+                    if ui.add_enabled(has_frames, Button::new("Exportar fotogramas…")).clicked() {
+                        actions.push(Action::ExportTimelapseFrames);
+                    }
+                });
+            }
             ui.menu_button("Ver", |ui| {
                 menu_item(ui, actions, "Ajustar a la ventana", "Ctrl+0", Action::FitView);
                 menu_item(ui, actions, "Tamaño real", "Ctrl+1", Action::ActualSize);
@@ -83,6 +100,11 @@ pub(crate) fn menu_bar(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>
                 frame.zoom * 100.0,
                 frame.rotation_degrees
             ));
+            if let Some(task) = frame.busy {
+                ui.separator();
+                ui.spinner();
+                ui.label(task);
+            }
         });
     });
 }

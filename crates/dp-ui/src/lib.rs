@@ -99,6 +99,13 @@ pub struct PointerInfo {
     pub samples_per_second: u32,
 }
 
+/// State of the timelapse recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimelapseInfo {
+    pub recording: bool,
+    pub frames: usize,
+}
+
 /// Read-only application state the UI displays this frame.
 pub struct Frame<'a> {
     pub document: &'a Document,
@@ -116,6 +123,12 @@ pub struct Frame<'a> {
     pub transforming: bool,
     /// Something has been copied and can be pasted.
     pub can_paste: bool,
+    /// `None` when timelapse recording is unavailable.
+    pub timelapse: Option<TimelapseInfo>,
+    /// A long task running in the background, named for the status bar.
+    pub busy: Option<&'a str>,
+    /// Something that finished well and is worth telling, until dismissed.
+    pub notice: Option<&'a str>,
     /// A recovery copy from a run that ended unexpectedly, described for the
     /// user, waiting to be recovered or discarded.
     pub recovery: Option<&'a str>,
@@ -179,6 +192,12 @@ pub enum Action {
     Cut,
     /// Pastes the copied content as a new layer, ready to be placed.
     Paste,
+    SetTimelapseRecording(bool),
+    /// Saves the timelapse as an animated GIF.
+    ExportTimelapseGif,
+    /// Copies the timelapse frames into a folder.
+    ExportTimelapseFrames,
+    DismissNotice,
     /// Answers to the offer of a recovery copy.
     Recover,
     DiscardRecovery,

@@ -128,6 +128,8 @@ impl State {
             Some(dir) => session.enable_autosave(&dir),
             None => tracing::warn!("no user data folder found; recovery copies are disabled"),
         }
+        // Timelapse frames are scratch data until the document is saved.
+        session.enable_timelapse(&std::env::temp_dir().join("DrawPaint").join("timelapse"));
         let native_pen = NativePen::install(&window);
         tracing::info!(native_pen = native_pen.is_some(), "pointer input ready");
 
@@ -231,7 +233,7 @@ impl State {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.pointer.poll_native(&mut self.samples);
         self.process_samples();
-        self.session.autosave_tick();
+        self.session.background_tick();
 
         if self.repaint_at.is_some_and(|at| at <= Instant::now()) {
             self.repaint_at = None;
@@ -241,7 +243,7 @@ impl State {
         // the previous one is still being written) is retried shortly rather
         // than spinning the loop.
         let retry = Instant::now() + AUTOSAVE_RETRY;
-        let autosave_at = self.session.autosave_due().map(|due| due.max(retry));
+        let autosave_at = self.session.background_due().map(|due| due.max(retry));
         // Sleep until whichever comes first: a repaint or a recovery copy.
         let wake_at = [self.repaint_at, autosave_at].into_iter().flatten().min();
         event_loop.set_control_flow(match wake_at {

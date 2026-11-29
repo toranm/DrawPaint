@@ -2,6 +2,7 @@
 
 mod document;
 mod image_file;
+pub mod timelapse;
 
 pub use document::{load_document, save_document, LoadedDocument, DOCUMENT_EXTENSION};
 pub use image_file::{export_image, import_image, write_png, ImportedImage};

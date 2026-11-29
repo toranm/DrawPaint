@@ -6,6 +6,7 @@ mod autosave;
 mod gpu;
 mod pointer;
 mod session;
+mod timelapse;
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();

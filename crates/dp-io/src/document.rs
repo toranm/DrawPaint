@@ -51,14 +51,16 @@ fn layer_path(id: LayerId) -> String {
 /// Saves `document` to `path`.
 ///
 /// `layer_pixels` supplies each layer's premultiplied RGBA8 pixels and
-/// `merged` is the opaque flattened image. The file is written beside its
-/// destination and renamed over it, so a failed save never destroys the
-/// previous version.
+/// `merged` is the opaque flattened image. `timelapse` lists the recorded
+/// timelapse frames, in order, to keep with the document. The file is
+/// written beside its destination and renamed over it, so a failed save
+/// never destroys the previous version.
 pub fn save_document(
     path: &Path,
     document: &Document,
     mut layer_pixels: impl FnMut(LayerId) -> Vec<u8>,
     merged: &[u8],
+    timelapse: &[std::path::PathBuf],
 ) -> Result<(), IoError> {
     let (width, height) = (document.width(), document.height());
     check_buffer(width, height, merged)?;
@@ -104,6 +106,15 @@ pub fn save_document(
             image::ImageFormat::Png,
         )?;
         zip.write_all(&png)?;
+
+        // JPEG frames are already compressed too.
+        for (index, frame) in timelapse.iter().enumerate() {
+            zip.start_file(
+                format!("{}{}", crate::timelapse::ARCHIVE_DIR, crate::timelapse::frame_name(index)),
+                stored,
+            )?;
+            zip.write_all(&std::fs::read(frame)?)?;
+        }
 
         let file = zip.finish()?.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
@@ -228,7 +239,7 @@ mod tests {
     }
 
     fn save(path: &Path, document: &Document, pixels: &HashMap<LayerId, Vec<u8>>) -> Result<(), IoError> {
-        save_document(path, document, |id| pixels[&id].clone(), &[255; BYTES])
+        save_document(path, document, |id| pixels[&id].clone(), &[255; BYTES], &[])
     }
 
     #[test]
@@ -270,7 +281,7 @@ mod tests {
         let original = std::fs::read(&path).unwrap();
 
         // A layer callback returning the wrong amount of data fails the save.
-        let result = save_document(&path, &document, |_| vec![0; 3], &[255; BYTES]);
+        let result = save_document(&path, &document, |_| vec![0; 3], &[255; BYTES], &[]);
         assert!(matches!(result, Err(IoError::BufferSize { .. })));
         assert_eq!(std::fs::read(&path).unwrap(), original);
         let mut temp_name = path.file_name().unwrap().to_os_string();
@@ -342,5 +353,41 @@ mod tests {
         // Properties a version 1 file does not have default to off.
         assert!(!props.alpha_lock && !props.clip);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn timelapse_frames_travel_with_the_document() {
+        let dir = std::env::temp_dir().join(format!("dp-io-doc-timelapse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        let frames: Vec<std::path::PathBuf> = (0..3)
+            .map(|index| {
+                let frame = dir.join("in").join(crate::timelapse::frame_name(index));
+                let pixels = [index as u8 * 100, 0, 0, 255].repeat(16);
+                crate::timelapse::write_frame(&frame, 4, 4, &pixels, 64).unwrap();
+                frame
+            })
+            .collect();
+
+        let path = dir.join("with-timelapse.dpaint");
+        let (document, pixels) = sample();
+        save_document(&path, &document, |id| pixels[&id].clone(), &[255; BYTES], &frames).unwrap();
+        // The document itself loads as before.
+        assert_eq!(load_document(&path, 4096).unwrap().document, document);
+
+        let out = dir.join("out");
+        assert_eq!(crate::timelapse::extract_timelapse(&path, &out).unwrap(), 3);
+        let extracted = crate::timelapse::frames_in(&out);
+        assert_eq!(extracted.len(), 3);
+        for (original, copy) in frames.iter().zip(&extracted) {
+            assert_eq!(std::fs::read(original).unwrap(), std::fs::read(copy).unwrap());
+        }
+
+        // A document without frames extracts none and creates nothing.
+        save(&path, &document, &pixels).unwrap();
+        let empty = dir.join("empty");
+        assert_eq!(crate::timelapse::extract_timelapse(&path, &empty).unwrap(), 0);
+        assert!(!empty.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

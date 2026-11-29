@@ -11,10 +11,11 @@ use std::sync::Arc;
 use dp_core::{Document, Edit, History, Layer, LayerId, Mask, Rect, Snapshot, ViewTransform};
 use dp_input::{DeviceKind, Phase, PointerSample};
 use dp_render::{CanvasRenderer, Preview, StrokeStyle};
-use dp_ui::{Action, FloodSettings, Frame, PointerInfo, Tool, UiState};
+use dp_ui::{Action, FloodSettings, Frame, PointerInfo, TimelapseInfo, Tool, UiState};
 use glam::{vec2, Affine2, Vec2};
 
 use crate::autosave::{self, Autosave, Recovery};
+use crate::timelapse::Recorder;
 
 const DEFAULT_CANVAS_SIDE: u32 = 2048;
 /// Memory the undo history may hold before dropping its oldest steps.
@@ -22,6 +23,20 @@ const HISTORY_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 const IMAGE_EXTENSIONS: [&str; 3] = ["png", "jpg", "jpeg"];
 /// How often a recovery copy is written while there are unsaved changes.
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(120);
+/// Shortest time between two timelapse frames. Quick strokes share a frame.
+const TIMELAPSE_INTERVAL: Duration = Duration::from_secs(2);
+/// How often a running background task is checked for completion.
+const TASK_POLL: Duration = Duration::from_millis(250);
+const GIF_SIDE: u32 = 720;
+const GIF_MAX_FRAMES: usize = 400;
+const GIF_FRAME_MS: u32 = 70;
+
+/// A long operation running off the main thread. It resolves to a message
+/// for the user.
+struct Task {
+    label: &'static str,
+    worker: std::thread::JoinHandle<Result<String, String>>,
+}
 
 /// An operation that would lose unsaved changes and so may need the user's
 /// confirmation first.
@@ -175,6 +190,11 @@ pub struct Session {
     /// A recovery copy from an earlier run, offered to the user, with its
     /// description.
     recovery: Option<(Recovery, String)>,
+    timelapse: Option<Recorder>,
+    /// Changes not yet in a timelapse frame.
+    timelapse_pending: bool,
+    task: Option<Task>,
+    notice: Option<String>,
 
     /// Operation waiting for the unsaved-changes answer.
     awaiting_confirmation: Option<Guarded>,
@@ -211,6 +231,10 @@ impl Session {
             autosave: None,
             autosave_pending: false,
             recovery: None,
+            timelapse: None,
+            timelapse_pending: false,
+            task: None,
+            notice: None,
             awaiting_confirmation: None,
             error: None,
             exit_requested: false,
@@ -260,12 +284,111 @@ impl Session {
     /// Whether a modal dialog is waiting for an answer, so the canvas and
     /// shortcuts must not react.
     pub fn is_blocked(&self) -> bool {
-        self.awaiting_confirmation.is_some() || self.error.is_some() || self.recovery.is_some()
+        self.awaiting_confirmation.is_some()
+            || self.error.is_some()
+            || self.recovery.is_some()
+            || self.notice.is_some()
     }
 
     fn mark_modified(&mut self) {
         self.modified = true;
         self.autosave_pending = true;
+        self.timelapse_pending = true;
+    }
+
+    // --- Background work ----------------------------------------------------
+
+    /// When the event loop should next call [`Session::background_tick`].
+    pub fn background_due(&self) -> Option<Instant> {
+        let task = self.task.as_ref().map(|_| Instant::now() + TASK_POLL);
+        let timelapse =
+            self.timelapse.as_ref().filter(|recorder| self.timelapse_pending && recorder.recording);
+        [self.autosave_due(), timelapse.map(Recorder::due_at), task].into_iter().flatten().min()
+    }
+
+    /// Does whatever periodic work is due: recovery copies, timelapse
+    /// frames, and collecting the result of a finished background task.
+    pub fn background_tick(&mut self) {
+        self.autosave_tick();
+        self.timelapse_tick(false);
+        if self.task.as_ref().is_some_and(|task| task.worker.is_finished()) {
+            if let Some(task) = self.task.take() {
+                match task.worker.join() {
+                    Ok(Ok(message)) => self.notice = Some(message),
+                    Ok(Err(message)) => self.error = Some(message),
+                    Err(_) => self.error = Some(format!("{} falló de forma inesperada.", task.label)),
+                }
+            }
+        }
+    }
+
+    // --- Timelapse ----------------------------------------------------------
+
+    /// Starts recording the timelapse into a working folder under `root`.
+    pub fn enable_timelapse(&mut self, root: &Path) {
+        self.timelapse = Some(Recorder::new(root, TIMELAPSE_INTERVAL));
+    }
+
+    /// Records a frame if the picture changed since the last one. Unless
+    /// `force`d, it waits for the minimum interval and for the user to
+    /// finish what they are doing.
+    fn timelapse_tick(&mut self, force: bool) {
+        let busy = self.is_painting() || self.is_transforming() || self.is_blocked();
+        let Some(recorder) = &self.timelapse else { return };
+        if !self.timelapse_pending || !recorder.recording || (!force && (busy || !recorder.ready())) {
+            return;
+        }
+        let picture = self.renderer.flatten(&self.document);
+        let bounds = self.renderer.bounds();
+        if let Some(recorder) = &mut self.timelapse {
+            recorder.capture(bounds.width, bounds.height, picture);
+        }
+        self.timelapse_pending = false;
+    }
+
+    /// Every frame recorded so far, the current state of the picture included.
+    fn timelapse_frames(&mut self) -> Vec<PathBuf> {
+        self.finish_stroke();
+        self.timelapse_tick(true);
+        self.timelapse.as_mut().map(Recorder::frames).unwrap_or_default()
+    }
+
+    fn export_timelapse_gif(&mut self) {
+        if self.task.is_some() {
+            return;
+        }
+        let dialog =
+            rfd::FileDialog::new().add_filter("GIF animado", &["gif"]).set_file_name("timelapse.gif");
+        let Some(path) = dialog.save_file() else { return };
+        self.start_gif_export(with_default_extension(path, "gif"));
+    }
+
+    fn start_gif_export(&mut self, path: PathBuf) {
+        let frames = self.timelapse_frames();
+        let worker = std::thread::spawn(move || {
+            dp_io::timelapse::export_gif(&frames, &path, GIF_SIDE, GIF_MAX_FRAMES, GIF_FRAME_MS)
+                .map(|()| format!("Timelapse exportado a {}", path.display()))
+                .map_err(|error| format!("No se pudo exportar el timelapse: {error}"))
+        });
+        self.task = Some(Task { label: "Exportando el timelapse…", worker });
+    }
+
+    fn export_timelapse_frames(&mut self) {
+        let Some(folder) = rfd::FileDialog::new().pick_folder() else { return };
+        let result = self.copy_timelapse_frames(&folder);
+        if let Some(count) = self.report(result) {
+            self.notice = Some(format!("{count} fotogramas copiados a {}", folder.display()));
+        }
+    }
+
+    fn copy_timelapse_frames(&mut self, folder: &Path) -> anyhow::Result<usize> {
+        let frames = self.timelapse_frames();
+        for frame in &frames {
+            let name = frame.file_name().context("timelapse frame without a name")?;
+            std::fs::copy(frame, folder.join(name))
+                .with_context(|| format!("No se pudo copiar a {}", folder.display()))?;
+        }
+        Ok(frames.len())
     }
 
     // --- Recovery copies ---------------------------------------------------
@@ -336,7 +459,7 @@ impl Session {
     fn recover(&mut self) {
         let Some((recovery, _)) = self.recovery.take() else { return };
         let result = self.open_path(&recovery.file);
-        if self.report(result) {
+        if self.report(result).is_some() {
             // The copy stands in for the document it was made from, and its
             // changes are still unsaved.
             self.path = recovery.original.clone();
@@ -376,6 +499,12 @@ impl Session {
             transforming: self.transform.is_some(),
             can_paste: self.clipboard.is_some(),
             recovery: self.recovery.as_ref().map(|(_, description)| description.as_str()),
+            timelapse: self
+                .timelapse
+                .as_ref()
+                .map(|recorder| TimelapseInfo { recording: recorder.recording, frames: recorder.count() }),
+            busy: self.task.as_ref().map(|task| task.label),
+            notice: self.notice.as_deref(),
             confirm_unsaved: self.awaiting_confirmation.is_some(),
             error: self.error.as_deref(),
         }
@@ -906,6 +1035,10 @@ impl Session {
                 self.error = None;
                 return;
             }
+            Action::DismissNotice => {
+                self.notice = None;
+                return;
+            }
             Action::Recover => {
                 self.recover();
                 return;
@@ -1031,7 +1164,21 @@ impl Session {
                 false
             }
             Action::Paste => self.paste(),
-            Action::Recover | Action::DiscardRecovery => false,
+            Action::Recover | Action::DiscardRecovery | Action::DismissNotice => false,
+            Action::SetTimelapseRecording(recording) => {
+                if let Some(recorder) = &mut self.timelapse {
+                    recorder.recording = recording;
+                }
+                false
+            }
+            Action::ExportTimelapseGif => {
+                self.export_timelapse_gif();
+                false
+            }
+            Action::ExportTimelapseFrames => {
+                self.export_timelapse_frames();
+                false
+            }
             Action::ClearSelected => {
                 // Marks the document modified itself when pixels change.
                 self.clear_selected();
@@ -1129,13 +1276,14 @@ impl Session {
         self.report(result);
     }
 
-    fn report(&mut self, result: anyhow::Result<()>) -> bool {
+    /// Shows a failure to the user. Returns the value on success.
+    fn report<T>(&mut self, result: anyhow::Result<T>) -> Option<T> {
         match result {
-            Ok(()) => true,
+            Ok(value) => Some(value),
             Err(error) => {
                 tracing::error!("{error:#}");
                 self.error = Some(format!("{error:#}"));
-                false
+                None
             }
         }
     }
@@ -1156,6 +1304,11 @@ impl Session {
         self.path = path;
         self.modified = false;
         self.clear_autosave();
+        // A different document starts a different timelapse.
+        self.timelapse_pending = false;
+        if let Some(recorder) = &mut self.timelapse {
+            recorder.clear();
+        }
         self.stroke = None;
         self.selection_drag = None;
         self.transform = None;
@@ -1197,6 +1350,14 @@ impl Session {
             let loaded = dp_io::load_document(path, max)
                 .with_context(|| format!("No se pudo abrir {}", path.display()))?;
             self.set_document(loaded.document, &loaded.layers, Some(path.to_owned()));
+            if let Some(recorder) = &mut self.timelapse {
+                // Carry on from the frames saved with the document. Without
+                // them the document still opens; only its history is lost.
+                match dp_io::timelapse::extract_timelapse(path, recorder.dir()) {
+                    Ok(count) => recorder.resume_from(count),
+                    Err(error) => tracing::warn!("could not read the saved timelapse: {error}"),
+                }
+            }
         } else {
             let image = dp_io::import_image(path, max)
                 .with_context(|| format!("No se pudo abrir {}", path.display()))?;
@@ -1225,7 +1386,7 @@ impl Session {
             }
         };
         let result = self.save_to(&path);
-        let saved = self.report(result);
+        let saved = self.report(result).is_some();
         if saved {
             self.path = Some(path);
             self.modified = false;
@@ -1235,10 +1396,11 @@ impl Session {
     }
 
     fn save_to(&mut self, path: &Path) -> anyhow::Result<()> {
+        let timelapse = self.timelapse_frames();
         let merged = self.renderer.flatten(&self.document);
         let bounds = self.renderer.bounds();
         let pixels = self.renderer.pixels();
-        dp_io::save_document(path, &self.document, |id| pixels.read_rect(id, bounds), &merged)
+        dp_io::save_document(path, &self.document, |id| pixels.read_rect(id, bounds), &merged, &timelapse)
             .with_context(|| format!("No se pudo guardar {}", path.display()))
     }
 
@@ -2162,5 +2324,127 @@ mod tests {
         assert_eq!(session.document.layers().len(), 2);
         let image = session.renderer.flatten(&session.document);
         assert_eq!(image[..4], RED, "the 10 px square covers the 8 px canvas");
+    }
+
+    /// A session recording its timelapse with no minimum time between frames.
+    fn recording_session(name: &str) -> Option<(GpuTurn, Session, PathBuf)> {
+        let (turn, mut session) = session()?;
+        let root = temp_dir(name);
+        session.enable_timelapse(&root);
+        session.timelapse.as_mut().unwrap().interval = Duration::ZERO;
+        Some((turn, session, root))
+    }
+
+    fn frame_count(session: &Session) -> usize {
+        session.timelapse.as_ref().unwrap().count()
+    }
+
+    #[test]
+    fn timelapse_records_changes_only() {
+        let Some((_turn, mut session, root)) = recording_session("timelapse") else { return };
+        let mut ui = UiState::default();
+
+        session.background_tick();
+        assert_eq!(frame_count(&session), 0, "an untouched canvas records nothing");
+        assert!(session.background_due().is_none());
+
+        hard_brush(&mut ui, [1.0, 0.0, 0.0]);
+        // Mid-stroke nothing is recorded; the stroke is one frame once done.
+        session.pointer(&sample(Phase::Down, 10.0, 12.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Move, 50.0, 12.0), PAINT, &mut ui);
+        session.background_tick();
+        assert_eq!(frame_count(&session), 0);
+        session.pointer(&sample(Phase::Up, 50.0, 12.0), PAINT, &mut ui);
+        assert!(session.background_due().is_some());
+        session.background_tick();
+        session.background_tick();
+        assert_eq!(frame_count(&session), 1);
+
+        // Selecting does not change the picture, so it is not a frame.
+        ui.tool = Tool::SelectRect;
+        drag(&mut session, &mut ui, (0.0, 0.0), (20.0, 20.0), Combine::Replace);
+        session.background_tick();
+        assert_eq!(frame_count(&session), 1);
+
+        // With recording off, changes are skipped; turning it back on
+        // records the picture as it then stands.
+        session.apply(Action::SetTimelapseRecording(false), CANVAS_AREA);
+        session.apply(Action::ClearSelected, CANVAS_AREA);
+        session.background_tick();
+        assert_eq!(frame_count(&session), 1);
+        session.apply(Action::SetTimelapseRecording(true), CANVAS_AREA);
+        session.background_tick();
+        assert_eq!(frame_count(&session), 2);
+
+        // The frames on disk are pictures of the canvas at each moment.
+        let frames = session.timelapse_frames();
+        assert_eq!(frames.len(), 2);
+        let first = image::open(&frames[0]).unwrap().into_rgb8();
+        assert_eq!(first.dimensions(), (64, 48));
+        let on_line = first.get_pixel(30, 12);
+        assert!(on_line[0] > 200 && on_line[1] < 80, "the red line: {on_line:?}");
+        let info = session.frame(PointerInfo::default(), 4096).timelapse.unwrap();
+        assert_eq!((info.recording, info.frames), (true, 2));
+
+        drop(session);
+        assert!(
+            std::fs::read_dir(&root).map_or(true, |mut dir| dir.next().is_none()),
+            "scratch is cleaned up"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn timelapse_is_saved_reopened_and_exported() {
+        let Some((_turn, mut session, root)) = recording_session("timelapse-save") else { return };
+        let mut ui = UiState::default();
+        hard_brush(&mut ui, [1.0, 0.0, 0.0]);
+        for y in [10.0, 20.0, 30.0] {
+            draw_line(&mut session, &mut ui, y);
+            session.background_tick();
+        }
+        assert_eq!(frame_count(&session), 3);
+        // A change not yet recorded gets its frame when the document is saved.
+        draw_line(&mut session, &mut ui, 40.0);
+
+        let out = temp_dir("timelapse-out");
+        std::fs::create_dir_all(&out).unwrap();
+        let file = out.join("art.dpaint");
+        session.save_to(&file).unwrap();
+        assert_eq!(frame_count(&session), 4);
+
+        // A new canvas starts a new timelapse; reopening brings the old one back.
+        session.new_document(16, 16).unwrap();
+        assert_eq!(frame_count(&session), 0);
+        session.open_path(&file).unwrap();
+        assert_eq!(frame_count(&session), 4);
+        // And it continues where it left off.
+        draw_line(&mut session, &mut ui, 15.0);
+        session.background_tick();
+        assert_eq!(frame_count(&session), 5);
+
+        // Export as loose frames and as a GIF.
+        let frames_dir = out.join("frames");
+        std::fs::create_dir_all(&frames_dir).unwrap();
+        assert_eq!(session.copy_timelapse_frames(&frames_dir).unwrap(), 5);
+        assert_eq!(dp_io::timelapse::frames_in(&frames_dir).len(), 5);
+
+        let gif = out.join("timelapse.gif");
+        session.start_gif_export(gif.clone());
+        assert!(session.frame(PointerInfo::default(), 4096).busy.is_some());
+        // Wait for the background export, as the event loop would.
+        while session.task.is_some() {
+            std::thread::sleep(Duration::from_millis(10));
+            session.background_tick();
+        }
+        assert!(session.error.is_none(), "{:?}", session.error);
+        assert!(session.notice.as_deref().is_some_and(|text| text.contains("timelapse.gif")));
+        assert!(std::fs::metadata(&gif).unwrap().len() > 100);
+        session.apply(Action::DismissNotice, CANVAS_AREA);
+        assert!(!session.is_blocked());
+
+        drop(session);
+        std::fs::remove_dir_all(&out).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

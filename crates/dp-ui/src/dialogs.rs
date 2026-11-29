@@ -14,6 +14,15 @@ pub(crate) fn show(ctx: &egui::Context, state: &mut UiState, frame: &Frame<'_>, 
                 actions.push(Action::DismissError);
             }
         });
+    } else if let Some(notice) = frame.notice {
+        Modal::new(Id::unique("notice")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.label(notice);
+            ui.add_space(8.0);
+            if ui.button("Aceptar").clicked() {
+                actions.push(Action::DismissNotice);
+            }
+        });
     } else if let Some(recovery) = frame.recovery {
         Modal::new(Id::unique("recovery")).show(ctx, |ui| {
             ui.set_max_width(420.0);

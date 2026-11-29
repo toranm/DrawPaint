@@ -27,3 +27,6 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 wgpu.workspace = true
 winit.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg"] }

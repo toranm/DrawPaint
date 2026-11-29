@@ -43,6 +43,12 @@ impl Recovery {
 /// The per-user folder for recovery copies, if the system tells us where
 /// user data lives.
 pub fn default_dir() -> Option<PathBuf> {
+    Some(data_dir()?.join("recovery"))
+}
+
+/// The per-user folder for everything DrawPaint keeps between or during
+/// runs.
+pub fn data_dir() -> Option<PathBuf> {
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
@@ -51,7 +57,7 @@ pub fn default_dir() -> Option<PathBuf> {
             .filter(|path| path.is_absolute())
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
     };
-    Some(base?.join("DrawPaint").join("recovery"))
+    Some(base?.join("DrawPaint"))
 }
 
 /// Recovery copies found in `dir`, newest first.
@@ -137,6 +143,8 @@ impl Autosave {
                     &snapshot.document,
                     |id| layers.remove(&id).unwrap_or_default(),
                     &snapshot.merged,
+                    // Recovery copies stay small: the timelapse is not kept.
+                    &[],
                 )?;
                 Ok(())
             })();
