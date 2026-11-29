@@ -35,6 +35,19 @@ jobs:
           name: drawpaint-windows-x64
           path: target/release/drawpaint.exe
           if-no-files-found: error
+      - name: Build installer and portable zip
+        shell: pwsh
+        run: installer/build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drawpaint-windows-x64-installer
+          path: dist/*.msi
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drawpaint-windows-x64-portable
+          path: dist/*.zip
+          if-no-files-found: error
 
   linux:
     runs-on: ubuntu-latest

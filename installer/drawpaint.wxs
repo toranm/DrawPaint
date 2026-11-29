@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Windows installer for DrawPaint, built with the WiX Toolset (v5):
+
+    wix build installer/drawpaint.wxs -arch x64 -d Version=0.3.0 ^
+        -d Exe=target\release\drawpaint.exe -o drawpaint.msi
+
+  Paths in -d are relative to the folder the command runs in; the icon is
+  found relative to this file through -b (see installer/build.ps1).
+
+  The UpgradeCode identifies DrawPaint across versions and must never
+  change: it is what lets a newer installer replace an older one.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="DrawPaint"
+           Manufacturer="DrawPaint contributors"
+           Version="$(var.Version)"
+           UpgradeCode="9E20C249-D046-4BAF-A1B8-E83FF6CDFA3F"
+           Language="3082"
+           Scope="perMachine">
+    <SummaryInformation Description="Open source digital painting app" />
+    <MajorUpgrade DowngradeErrorMessage="Ya hay instalada una versión más reciente de DrawPaint." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon" SourceFile="icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/toranm/DrawPaint" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="DrawPaint">
+        <Component Id="Application">
+          <File Id="DrawPaintExe" Source="$(var.Exe)" Name="drawpaint.exe" KeyPath="yes">
+            <Shortcut Id="StartMenuShortcut"
+                      Directory="ProgramMenuFolder"
+                      Name="DrawPaint"
+                      Description="Pintura digital"
+                      WorkingDirectory="INSTALLFOLDER"
+                      Icon="AppIcon"
+                      Advertise="yes" />
+          </File>
+          <!-- Double-clicking a drawing opens it in DrawPaint. -->
+          <ProgId Id="DrawPaint.Drawing" Description="Dibujo de DrawPaint" Icon="AppIcon" Advertise="yes">
+            <Extension Id="dpaint" ContentType="application/x-drawpaint">
+              <Verb Id="open" Command="Abrir" Argument="&quot;%1&quot;" />
+            </Extension>
+          </ProgId>
+        </Component>
+        <Component Id="License">
+          <File Id="LicenseTxt" Source="$(var.License)" Name="LICENSE.txt" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="DrawPaint">
+      <ComponentRef Id="Application" />
+      <ComponentRef Id="License" />
+    </Feature>
+  </Package>
+</Wix>

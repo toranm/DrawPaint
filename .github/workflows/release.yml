@@ -1,8 +1,8 @@
 name: Release
 
-# Builds the Windows executable for a version tag (v0.2.0, ...), signs it
-# through SignPath when that is configured, and publishes a GitHub release.
-# See docs/SIGNING.md.
+# Builds the Windows executable for a version tag (v0.3.0, ...), signs it
+# through SignPath when that is configured, and publishes a GitHub release
+# with the installer (.msi) and the portable .zip. See docs/SIGNING.md.
 
 on:
   push:
@@ -47,17 +47,31 @@ jobs:
       - name: Pick the executable to publish
         shell: bash
         run: |
-          mkdir -p dist
+          mkdir -p signed-or-not
           if [ -f signed/drawpaint.exe ]; then
-            cp signed/drawpaint.exe dist/drawpaint.exe
+            cp signed/drawpaint.exe signed-or-not/drawpaint.exe
           else
             echo "::warning::Publishing an unsigned executable: SignPath is not configured."
-            cp target/release/drawpaint.exe dist/drawpaint.exe
+            cp target/release/drawpaint.exe signed-or-not/drawpaint.exe
           fi
-          cd dist && 7z a "drawpaint-${GITHUB_REF_NAME}-windows-x64.zip" drawpaint.exe
+
+      - name: Check the tag matches the version
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object { $_.name -eq "drawpaint" }).version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "Tag $env:GITHUB_REF_NAME does not match version $version in Cargo.toml."
+          }
+
+      - name: Build installer and portable zip
+        shell: pwsh
+        run: installer/build.ps1 -Exe signed-or-not\drawpaint.exe
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.zip
+          files: |
+            dist/*.msi
+            dist/*.zip
           generate_release_notes: true

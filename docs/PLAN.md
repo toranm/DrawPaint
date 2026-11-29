@@ -318,9 +318,29 @@ Los tests de render exigen un adaptador gráfico en CI (`DP_REQUIRE_GPU=1`): WAR
 - Formato `.dpaint` versión 3 (carpetas y miniatura); las versiones 1 y 2 se siguen abriendo.
 - Icono de la aplicación. Workflow de release con firma mediante SignPath preparado y **sin estrenar**: ver [SIGNING.md](SIGNING.md).
 
-Siguiente: fase 3 (reglas y simetría, formas, editor de pinceles, filtros, ventana de referencia, paletas, instalador).
+**Fase 3 (v0.3) — implementada, pendiente de prueba con tableta.**
+
+- Reglas: líneas paralelas, líneas radiales, círculos y elipses. Simetría: espejo, espejo doble, rotación y caleidoscopio (hasta 24 sectores). Tiradores sobre el lienzo para moverlas y girarlas.
+- Herramienta de forma: línea, rectángulo y elipse; contorno con el pincel actual o relleno; Mayús para formas regulares. La simetría también se aplica a las formas.
+- Editor de pinceles: punta redonda, cuadrada o con textura (cerdas, carboncillo, esponja, salpicadura), redondez, ángulo, giro con el trazo, espaciado, variación al azar (giro, tamaño, dispersión) y textura de papel (grano fino, lienzo, rugoso) con intensidad y escala. Cuatro pinceles nuevos que lo aprovechan.
+- Biblioteca de pinceles: guardar con nombre, eliminar, importar y exportar (`.dpbrush`, JSON). Se conserva en la carpeta de datos del usuario.
+- Filtros en GPU con vista previa en vivo: brillo y contraste, tono/saturación/luminosidad, desenfoque gaussiano, enfocar, mosaico, posterizar, escala de grises, invertir. Respetan la selección.
+- Ventana de referencia con zoom y toma de color. Paleta de colores (formato `.gpl` de GIMP) y colores recientes.
+- Instalador MSI (WiX) y zip portable, generados en cada ejecución de CI y publicados en las releases.
+
+Siguiente: fase 4 (PSD y ORA, texto, perspectiva y malla, máscaras de capa, i18n, atajos y preferencias).
 
 Limitaciones conocidas de lo ya hecho:
+
+- **Reglas**: una sola regla activa y sin regla de perspectiva. Con una regla activa el estabilizador no actúa (la regla ya fija el trazo). La regla de líneas paralelas toma su dirección del ángulo ajustado, no del primer movimiento del trazo. Las guías no se guardan en el archivo y vuelven al centro al abrir otro documento.
+- **Simetría**: las copias reflejadas giran la punta pero no la voltean (se nota solo con puntas de textura asimétricas).
+- **Formas**: sin polígonos, sin curvas Bézier y sin edición posterior: una vez soltada, la forma son píxeles. El relleno no tiene contorno a la vez.
+- **Puntas y papel**: las texturas son las siete que genera el programa; todavía no se pueden importar imágenes como punta o como papel. El difumino usa siempre punta redonda.
+- **Editor de pinceles**: sin vista previa del trazo en el panel, y sin curvas de presión dibujables (solo el exponente).
+- **Filtros**: actúan sobre la capa activa, no sobre carpetas ni sobre todo el dibujo. El desenfoque llega a 64 px y en lienzos grandes con gráficos integrados la vista previa puede ir con retraso. Sin curvas, niveles ni balance de color todavía.
+- **Ventana de referencia**: una sola imagen, no se recuerda entre sesiones y no se puede rotar ni voltear.
+- **Paleta**: una sola paleta; importar sustituye la actual.
+- **Instalador**: instala para todos los usuarios (pide permisos de administrador) y no está firmado; la firma con SignPath cubre de momento solo el ejecutable que lleva dentro.
 
 - **Transformación**: interpolación bilineal, sin filtrado al reducir mucho (puede verse dentado); sin transformación libre de esquinas, perspectiva ni malla (fase 4). Al aplicarla se pierde la selección.
 - **Selección**: bordes sin suavizar y sin difuminado, expansión ni contracción; el contorno no está animado. No se guarda en el archivo.
@@ -334,7 +354,7 @@ Limitaciones conocidas de lo ya hecho:
 - **Portapapeles**: interno de la app; todavía no se comparte con el portapapeles del sistema (no se puede pegar desde otro programa ni hacia él).
 - **Copias de recuperación**: se guardan en `%APPDATA%\DrawPaint\recovery` (Windows) o `~/.local/share/DrawPaint/recovery` (Linux). La lectura de las capas desde la GPU ocurre en el hilo principal (solo la compresión y la escritura van en segundo plano), así que en lienzos grandes puede notarse una pausa breve. Con dos ventanas abiertas a la vez, la segunda ofrece recuperar la copia de la primera.
 - **Compresión del `.dpaint`**: Deflate del propio ZIP en lugar de zstd, y capas completas en lugar de recortadas. El formato lleva número de versión para poder cambiarlo.
-- **Estabilizador**: suavizado exponencial por muestra; Catmull-Rom y el modo "cuerda" quedan para la fase 3.
+- **Estabilizador**: suavizado exponencial por muestra; Catmull-Rom y el modo "cuerda" siguen pendientes.
 - **Readback síncrono** al terminar cada trazo, y lectura de la capa completa en el cubo, la varita y la transformación; pasará a asíncrono si se nota con lienzos grandes.
 - **Sin descarga de capas a RAM** ni límite de capas por VRAM todavía: el máximo es fijo (256).
 - **Latencia (spike R2)**: sin medir.

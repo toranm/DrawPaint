@@ -21,7 +21,9 @@ El ejecutable de Windows sale sin firmar, y por eso SmartScreen avisa al abrir u
 
 ## Cómo se publica una versión
 
-Al subir una etiqueta de versión (por ejemplo `v0.2.0`), el workflow compila y prueba en Windows, envía el ejecutable a SignPath, espera la copia firmada y publica una release de GitHub con el zip.
+Al subir una etiqueta de versión (por ejemplo `v0.3.0`, que debe coincidir con la versión de `Cargo.toml`), el workflow compila y prueba en Windows, envía el ejecutable a SignPath, espera la copia firmada y publica una release de GitHub con el instalador `.msi` y el zip portable.
+
+Se firma el ejecutable, que es lo que va dentro de ambas descargas. El archivo `.msi` en sí todavía no se firma: hacerlo requiere una segunda configuración de artefacto en SignPath y queda pendiente hasta tener el alta.
 
 Mientras la variable `SIGNPATH_ORGANIZATION_ID` no exista, el paso de firma se salta y la release se publica **sin firmar**, con un aviso en el registro de la ejecución.
 

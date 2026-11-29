@@ -674,7 +674,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "dp-brush"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "glam",
  "serde",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "dp-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "glam",
  "lz4_flex",
@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "dp-input"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "glam",
  "raw-window-handle",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "dp-io"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dp-core",
  "image",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "dp-render"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "dp-brush",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "dp-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dp-brush",
  "dp-core",
@@ -742,7 +742,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "drawpaint"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "dp-brush",
