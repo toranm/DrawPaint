@@ -135,7 +135,7 @@ impl CanvasRenderer {
         if let Some(target) = self.pixels.get(layer) {
             let selection = self.has_selection.then_some(&self.selection);
             let mut encoder = self.device.create_command_encoder(&Default::default());
-            self.stroke.render(&self.device, &self.queue, &mut encoder, &target.view, style, selection);
+            self.stroke.render(&self.device, &self.queue, &mut encoder, target, style, selection);
             self.stroke.commit(&mut encoder, &target.texture, rect);
             self.queue.submit([encoder.finish()]);
         }
@@ -188,7 +188,7 @@ impl CanvasRenderer {
                 match preview {
                     Preview::Stroke(style) => {
                         let selection = self.has_selection.then_some(&self.selection);
-                        self.stroke.render(&self.device, &self.queue, encoder, &layer.view, style, selection);
+                        self.stroke.render(&self.device, &self.queue, encoder, layer, style, selection);
                     }
                     Preview::Floating(float_to_canvas) => {
                         let target = self.stroke.preview();

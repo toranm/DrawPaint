@@ -12,6 +12,8 @@ struct Instance {
     @location(1) radius: f32,
     @location(2) hardness: f32,
     @location(3) flow: f32,
+    // Unused here; the smudge brush shares this instance layout.
+    @location(4) step: vec2<f32>,
 }
 
 struct VertexOutput {

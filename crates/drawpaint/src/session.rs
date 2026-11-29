@@ -710,11 +710,15 @@ impl Session {
     fn begin_stroke(&mut self, pos: Vec2, sample: &PointerSample, ui: &UiState) {
         self.finish_stroke();
         let Some(layer) = self.paintable_layer() else { return };
+        // The eraser end of the pen always erases, whatever the brush is.
+        let erasing = sample.device == DeviceKind::Eraser;
         let style = StrokeStyle {
+            kind: if erasing { dp_brush::BrushKind::Paint } else { ui.brush.kind },
             color: ui.color,
             opacity: ui.brush.opacity,
-            erase: ui.brush.erase || sample.device == DeviceKind::Eraser,
+            erase: ui.brush.erase || erasing,
             alpha_lock: layer.props.alpha_lock,
+            size: ui.brush.size,
         };
         self.renderer.begin_stroke();
         let builder = StrokeBuilder::begin(ui.brush, pos, sample.pressure, &mut self.dab_scratch);

@@ -1,13 +1,19 @@
 //! Renders on a real (or software) GPU and checks the resulting pixels.
 
-use dp_brush::{BrushParams, Dab, StrokeBuilder};
+use dp_brush::{BrushKind, BrushParams, Dab, StrokeBuilder};
 use dp_core::{BlendMode, Document, Edit, History, LayerId, LayerProps, Mask, Rect, Snapshot};
 use dp_render::{CanvasRenderer, StrokeStyle, CANVAS_FORMAT};
 use glam::vec2;
 
 const SIZE: u32 = 256;
-const BLUE: StrokeStyle =
-    StrokeStyle { color: [0.0, 0.0, 1.0], opacity: 1.0, erase: false, alpha_lock: false };
+const BLUE: StrokeStyle = StrokeStyle {
+    kind: BrushKind::Paint,
+    color: [0.0, 0.0, 1.0],
+    opacity: 1.0,
+    erase: false,
+    alpha_lock: false,
+    size: 40.0,
+};
 
 /// Returns `None` when the machine has no usable graphics adapter.
 ///
@@ -631,4 +637,95 @@ fn layers_clip_to_folders_and_strokes_show_inside_them() {
     let preview = renderer.flatten_with(&document, Some((shape, dp_render::Preview::Stroke(BLUE))));
     assert_eq!(pixel(&preview, 200, 30), [255, 255, 255, 255]);
     assert_eq!(pixel(&preview, 240, 240), [0, 255, 0, 255]);
+}
+
+/// Commits a straight stroke of evenly spaced dabs with the given style.
+fn straight_stroke(
+    renderer: &mut CanvasRenderer,
+    layer: LayerId,
+    from: (f32, f32),
+    to: (f32, f32),
+    style: StrokeStyle,
+) {
+    let steps = 60;
+    let dabs: Vec<Dab> = (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            Dab {
+                center: vec2(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t),
+                radius: style.size * 0.5,
+                flow: 0.6,
+                hardness: 0.5,
+            }
+        })
+        .collect();
+    renderer.begin_stroke();
+    renderer.queue_dabs(&dabs);
+    renderer.commit_stroke(layer, bounds(&dabs), style);
+}
+
+#[test]
+fn blur_brush_softens_only_where_it_passes() {
+    let Some((_turn, document, mut renderer)) = setup() else { return };
+    let layer = document.active();
+    // A hard vertical edge: red on the left half, nothing on the right.
+    fill_rect(&mut renderer, layer, Rect::new(0, 0, SIZE / 2, SIZE), [255, 0, 0, 255]);
+    let style = StrokeStyle { kind: BrushKind::Blur, size: 50.0, ..BLUE };
+    // Across the edge, in the upper part of the canvas only.
+    straight_stroke(&mut renderer, layer, (90.0, 60.0), (170.0, 60.0), style);
+
+    let pixels = renderer.pixels().read_rect(layer, full());
+    // Just inside each side of the edge the stroke mixed the two.
+    let left = pixel(&pixels, 126, 60);
+    let right = pixel(&pixels, 129, 60);
+    assert!(left[3] < 250 && left[3] > 100, "softened on the red side: {left:?}");
+    assert!(right[3] > 5 && right[3] < 150, "bled into the empty side: {right:?}");
+    assert_eq!(left[1], 0, "blurring never invents colour");
+    // Away from the stroke the edge is as sharp as before.
+    assert_eq!(pixel(&pixels, 127, 200), [255, 0, 0, 255]);
+    assert_eq!(pixel(&pixels, 128, 200), [0, 0, 0, 0]);
+    // Flat areas are unchanged even under the brush.
+    assert_eq!(pixel(&pixels, 95, 60), [255, 0, 0, 255]);
+
+    // With alpha lock the stroke may not change coverage at all.
+    let before: Vec<u8> = pixels.chunks_exact(4).map(|p| p[3]).collect();
+    let locked = StrokeStyle { alpha_lock: true, ..style };
+    straight_stroke(&mut renderer, layer, (90.0, 200.0), (170.0, 200.0), locked);
+    let after: Vec<u8> = renderer.pixels().read_rect(layer, full()).chunks_exact(4).map(|p| p[3]).collect();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn smudge_brush_drags_paint_along_the_stroke() {
+    let Some((_turn, document, mut renderer)) = setup() else { return };
+    let layer = document.active();
+    fill_rect(&mut renderer, layer, Rect::new(0, 0, SIZE / 2, SIZE), [255, 0, 0, 255]);
+    let style = StrokeStyle { kind: BrushKind::Smudge, size: 30.0, ..BLUE };
+    // From inside the red, out into the empty half.
+    straight_stroke(&mut renderer, layer, (100.0, 60.0), (190.0, 60.0), style);
+
+    let pixels = renderer.pixels().read_rect(layer, full());
+    // Red was pulled past the edge, fading with distance.
+    let near = pixel(&pixels, 140, 60);
+    let far = pixel(&pixels, 180, 60);
+    assert!(near[3] > 60, "paint was dragged out: {near:?}");
+    assert!(near[3] > far[3], "and thins out further along: {near:?} then {far:?}");
+    assert_eq!((near[1], near[2]), (0, 0), "smudging uses the paint that is there, not the brush colour");
+    // Outside the stroke's path nothing moved.
+    assert_eq!(pixel(&pixels, 140, 120), [0, 0, 0, 0]);
+    assert_eq!(pixel(&pixels, 100, 120), [255, 0, 0, 255]);
+
+    // Dragging the other way pulls emptiness into the paint.
+    straight_stroke(&mut renderer, layer, (160.0, 200.0), (90.0, 200.0), style);
+    let pixels = renderer.pixels().read_rect(layer, full());
+    assert!(pixel(&pixels, 118, 200)[3] < 230, "{:?}", pixel(&pixels, 118, 200));
+
+    // The selection limits the smudge: nothing outside it changes.
+    let selection = Mask::from_rect(SIZE, SIZE, Rect::new(0, 0, SIZE / 2, SIZE));
+    renderer.set_selection(Some(&selection));
+    let before = renderer.pixels().read_rect(layer, full());
+    straight_stroke(&mut renderer, layer, (100.0, 20.0), (190.0, 20.0), style);
+    let after = renderer.pixels().read_rect(layer, full());
+    assert_eq!(pixel(&after, 140, 20), pixel(&before, 140, 20));
+    assert_eq!(pixel(&after, 140, 20), [0, 0, 0, 0]);
 }

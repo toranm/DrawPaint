@@ -20,8 +20,21 @@ pub struct Dab {
     pub hardness: f32,
 }
 
+/// What a brush does to the layer where it passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrushKind {
+    /// Adds paint, or removes it when erasing.
+    #[default]
+    Paint,
+    /// Softens what is already there.
+    Blur,
+    /// Drags the existing paint along the stroke.
+    Smudge,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrushParams {
+    pub kind: BrushKind,
     /// Diameter in canvas pixels at full pressure.
     pub size: f32,
     /// Diameter at zero pressure, as a fraction of `size`.
@@ -48,6 +61,7 @@ pub struct BrushParams {
 impl Default for BrushParams {
     fn default() -> Self {
         Self {
+            kind: BrushKind::Paint,
             size: 12.0,
             min_size_ratio: 0.1,
             spacing: 0.1,
@@ -282,7 +296,9 @@ mod tests {
     #[test]
     fn presets_are_sane() {
         let all = presets();
-        assert_eq!(all.len(), 5);
+        assert_eq!(all.len(), 7);
+        assert_eq!(all.iter().filter(|p| p.params.kind == BrushKind::Blur).count(), 1);
+        assert_eq!(all.iter().filter(|p| p.params.kind == BrushKind::Smudge).count(), 1);
         assert_eq!(all.iter().filter(|p| p.params.erase).count(), 1);
         for preset in all {
             let p = preset.params;
