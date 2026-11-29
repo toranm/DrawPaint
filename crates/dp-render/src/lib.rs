@@ -8,6 +8,7 @@
 
 mod canvas;
 mod compositor;
+mod filter;
 mod floating;
 mod pixels;
 mod present;

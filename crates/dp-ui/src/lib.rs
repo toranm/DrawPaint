@@ -10,7 +10,7 @@ mod dialogs;
 mod panels;
 
 use dp_brush::{BrushLibrary, BrushParams};
-use dp_core::{Document, Guides, LayerId, LayerProps, ShapeKind};
+use dp_core::{Document, Filter, Guides, LayerId, LayerProps, ShapeKind};
 use dp_input::DeviceKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -188,6 +188,9 @@ pub struct Frame<'a> {
     pub guides: Guides,
     /// Layer content is lifted and being moved, scaled or rotated.
     pub transforming: bool,
+    /// The filter being adjusted on the active layer, shown but not yet
+    /// applied.
+    pub filter: Option<Filter>,
     /// Something has been copied and can be pasted.
     pub can_paste: bool,
     /// Recently used drawings, most recent first.
@@ -270,6 +273,12 @@ pub enum Action {
     FlipTransform {
         horizontal: bool,
     },
+    /// Starts adjusting a filter on the active layer.
+    BeginFilter(Filter),
+    /// Changes the settings of the filter being adjusted.
+    SetFilter(Filter),
+    ApplyFilter,
+    CancelFilter,
     /// Copies the selected part of the active layer, or all of it.
     Copy,
     Cut,

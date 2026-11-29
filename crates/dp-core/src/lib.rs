@@ -2,6 +2,7 @@
 //! dependencies.
 
 mod document;
+mod filter;
 mod geometry;
 pub mod guides;
 pub mod history;
@@ -10,6 +11,7 @@ mod shape;
 pub mod view;
 
 pub use document::{BlendMode, Document, DocumentError, Layer, LayerId, LayerKind, LayerProps};
+pub use filter::Filter;
 pub use geometry::Rect;
 pub use guides::{Guides, Ruler, RulerKind, Symmetry, SymmetryKind};
 pub use history::{Edit, History, PixelStore, Snapshot};

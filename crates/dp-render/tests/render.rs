@@ -789,3 +789,138 @@ fn textured_tips_and_paper_break_up_the_paint() {
     let plain = StrokeStyle { paper: 101, grain: 0.0, tip: dp_brush::BrushTip::Texture(424242), ..BLUE };
     assert_eq!(coverage(&stamp(&mut renderer, layer, dab, plain)), solid_cover);
 }
+
+/// Fills the left half of `layer` with opaque red and the right with
+/// half-transparent green.
+fn two_tone(renderer: &mut CanvasRenderer, layer: LayerId) {
+    let mut pixels = Vec::new();
+    for _ in 0..SIZE {
+        for x in 0..SIZE {
+            pixels.extend_from_slice(if x < SIZE / 2 { &[200, 40, 40, 255] } else { &[0, 100, 0, 128] });
+        }
+    }
+    renderer.pixels().write_rect(layer, full(), &pixels);
+}
+
+#[test]
+fn colour_filters_change_colour_and_keep_alpha() {
+    use dp_core::Filter;
+    let Some((_turn, document, mut renderer)) = setup() else { return };
+    let layer = document.active();
+    let run = |renderer: &mut CanvasRenderer, filter| {
+        two_tone(renderer, layer);
+        let before = renderer.commit_filter(layer, filter);
+        assert_eq!(pixel(&before, 10, 10), [200, 40, 40, 255], "the pixels from before are returned");
+        renderer.pixels().read_rect(layer, full())
+    };
+
+    let inverted = run(&mut renderer, Filter::Invert);
+    assert!(close(pixel(&inverted, 10, 10), [55, 215, 215, 255]));
+    // Premultiplied green 100/128 is straight 0.78; inverted, 0.22 of 128.
+    assert!(close(pixel(&inverted, 200, 10), [128, 28, 128, 128]));
+
+    let gray = pixel(&run(&mut renderer, Filter::Grayscale), 10, 10);
+    assert!(gray[0] == gray[1] && gray[1] == gray[2] && gray[3] == 255, "{gray:?}");
+    assert!((80..=95).contains(&gray[0]), "{gray:?}");
+
+    let brighter = run(&mut renderer, Filter::BrightnessContrast { brightness: 0.2, contrast: 0.0 });
+    assert!(close(pixel(&brighter, 10, 10), [251, 91, 91, 255]));
+    let flat = run(&mut renderer, Filter::BrightnessContrast { brightness: 0.0, contrast: -1.0 });
+    assert!(close(pixel(&flat, 10, 10), [128, 128, 128, 255]));
+
+    // A third of a turn takes red to green.
+    let turned = run(&mut renderer, Filter::HueSaturation { hue: 120.0, saturation: 0.0, lightness: 0.0 });
+    assert!(close(pixel(&turned, 10, 10), [40, 200, 40, 255]), "{:?}", pixel(&turned, 10, 10));
+    let dull = pixel(
+        &run(&mut renderer, Filter::HueSaturation { hue: 0.0, saturation: -1.0, lightness: 0.0 }),
+        10,
+        10,
+    );
+    assert!(dull[0].abs_diff(dull[1]) <= 2 && dull[1].abs_diff(dull[2]) <= 2, "{dull:?}");
+    let black = run(&mut renderer, Filter::HueSaturation { hue: 0.0, saturation: 0.0, lightness: -1.0 });
+    assert!(close(pixel(&black, 10, 10), [0, 0, 0, 255]));
+
+    let poster = run(&mut renderer, Filter::Posterize { levels: 2 });
+    assert!(close(pixel(&poster, 10, 10), [255, 0, 0, 255]));
+
+    // Neutral settings change nothing at all.
+    for neutral in [Filter::ALL[0], Filter::ALL[1], Filter::Sharpen { amount: 0.0 }] {
+        let mut expected = Vec::new();
+        two_tone(&mut renderer, layer);
+        expected.extend(renderer.pixels().read_rect(layer, full()));
+        renderer.commit_filter(layer, neutral);
+        let after = renderer.pixels().read_rect(layer, full());
+        assert!(after.iter().zip(&expected).all(|(a, e)| a.abs_diff(*e) <= 1), "{neutral:?}");
+    }
+}
+
+#[test]
+fn blur_sharpen_and_mosaic_move_colour_between_pixels() {
+    use dp_core::Filter;
+    let Some((_turn, document, mut renderer)) = setup() else { return };
+    let layer = document.active();
+    let mid = SIZE / 2;
+
+    two_tone(&mut renderer, layer);
+    renderer.commit_filter(layer, Filter::Blur { radius: 12.0 });
+    let blurred = renderer.pixels().read_rect(layer, full());
+    save("filter_blur.png", &blurred);
+    // Far from the edge nothing changes; across it the two sides mix.
+    assert!(close(pixel(&blurred, 20, 100), [200, 40, 40, 255]));
+    assert!(close(pixel(&blurred, 236, 100), [0, 100, 0, 128]));
+    let (left, right) = (pixel(&blurred, mid - 2, 100), pixel(&blurred, mid + 1, 100));
+    assert!(left[3] < 255 && left[3] > 128 && left[1] > 40, "{left:?}");
+    assert!(right[0] > 0 && right[3] > 128, "{right:?}");
+    // Rows are all alike, so the vertical pass must not have changed them.
+    assert_eq!(pixel(&blurred, mid - 2, 100), pixel(&blurred, mid - 2, 30));
+
+    // Sharpening overshoots on each side of an edge and keeps alpha.
+    two_tone(&mut renderer, layer);
+    renderer.commit_filter(layer, Filter::Sharpen { amount: 1.0 });
+    let sharp = renderer.pixels().read_rect(layer, full());
+    assert_eq!(pixel(&sharp, mid - 1, 50), [255, 0, 80, 255]);
+    assert!(close(pixel(&sharp, 20, 50), [200, 40, 40, 255]));
+    assert_eq!(pixel(&sharp, mid, 50)[3], 128);
+
+    // Mosaic: every pixel of a block has the block's colour.
+    let mut pixels = solid([0, 0, 0, 0]);
+    for (index, chunk) in pixels.chunks_exact_mut(4).enumerate() {
+        let (x, y) = (index as u32 % SIZE, index as u32 / SIZE);
+        chunk.copy_from_slice(&[(x % 256) as u8, (y % 256) as u8, 0, 255]);
+    }
+    renderer.pixels().write_rect(layer, full(), &pixels);
+    renderer.commit_filter(layer, Filter::Mosaic { size: 16 });
+    let mosaic = renderer.pixels().read_rect(layer, full());
+    save("filter_mosaic.png", &mosaic);
+    assert_eq!(pixel(&mosaic, 32, 48), pixel(&mosaic, 47, 63));
+    assert_ne!(pixel(&mosaic, 47, 48), pixel(&mosaic, 48, 48));
+    assert!(close(pixel(&mosaic, 40, 56), [40, 56, 0, 255]), "{:?}", pixel(&mosaic, 40, 56));
+}
+
+#[test]
+fn filters_respect_the_selection_and_preview_without_committing() {
+    use dp_core::Filter;
+    let Some((_turn, document, mut renderer)) = setup() else { return };
+    let layer = document.active();
+    two_tone(&mut renderer, layer);
+    let original = renderer.pixels().read_rect(layer, full());
+
+    // A preview shows the filter in the composite and leaves the layer be.
+    let shown = renderer.flatten_with(&document, Some((layer, dp_render::Preview::Filter(Filter::Invert))));
+    assert!(close(pixel(&shown, 10, 10), [55, 215, 215, 255]));
+    assert_eq!(renderer.pixels().read_rect(layer, full()), original);
+    assert!(close(pixel(&renderer.flatten(&document), 10, 10), [200, 40, 40, 255]));
+
+    // With a selection, only the selected part changes, blur included.
+    let selection = Mask::from_rect(SIZE, SIZE, Rect::new(0, 0, SIZE, 64));
+    renderer.set_selection(Some(&selection));
+    renderer.commit_filter(layer, Filter::Invert);
+    let pixels = renderer.pixels().read_rect(layer, full());
+    assert!(close(pixel(&pixels, 10, 10), [55, 215, 215, 255]));
+    assert_eq!(pixel(&pixels, 10, 100), [200, 40, 40, 255]);
+    renderer.pixels().write_rect(layer, full(), &original);
+    renderer.commit_filter(layer, Filter::Blur { radius: 10.0 });
+    let pixels = renderer.pixels().read_rect(layer, full());
+    assert_ne!(pixel(&pixels, SIZE / 2 - 2, 10), [200, 40, 40, 255]);
+    assert_eq!(pixel(&pixels, SIZE / 2 - 2, 100), [200, 40, 40, 255]);
+}

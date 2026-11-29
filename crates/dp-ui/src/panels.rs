@@ -1,5 +1,5 @@
 use dp_brush::{BrushKind, BrushParams, BrushTip, TextureUse};
-use dp_core::{BlendMode, Guides, LayerProps, RulerKind, ShapeKind, SymmetryKind};
+use dp_core::{BlendMode, Filter, Guides, LayerProps, RulerKind, ShapeKind, SymmetryKind};
 use dp_input::DeviceKind;
 use egui::{Button, Slider};
 
@@ -64,6 +64,14 @@ pub(crate) fn menu_bar(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>
                 }
                 menu_item(ui, actions, "Invertir", "Ctrl+Mayús+I", Action::InvertSelection);
             });
+            ui.menu_button("Filtro", |ui| {
+                for filter in Filter::ALL {
+                    let label = format!("{}…", filter_name(filter));
+                    if ui.add_enabled(frame.filter.is_none(), Button::new(label)).clicked() {
+                        actions.push(Action::BeginFilter(filter));
+                    }
+                }
+            });
             if let Some(timelapse) = frame.timelapse {
                 ui.menu_button("Timelapse", |ui| {
                     let mut recording = timelapse.recording;
@@ -111,6 +119,76 @@ pub(crate) fn menu_bar(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>
             }
         });
     });
+}
+
+pub(crate) fn filter_name(filter: Filter) -> &'static str {
+    match filter {
+        Filter::BrightnessContrast { .. } => "Brillo y contraste",
+        Filter::HueSaturation { .. } => "Tono, saturación y luminosidad",
+        Filter::Invert => "Invertir colores",
+        Filter::Grayscale => "Escala de grises",
+        Filter::Posterize { .. } => "Posterizar",
+        Filter::Blur { .. } => "Desenfoque gaussiano",
+        Filter::Sharpen { .. } => "Enfocar",
+        Filter::Mosaic { .. } => "Mosaico",
+    }
+}
+
+/// A slider from -100 to +100 over a value from -1 to 1.
+fn signed_slider<'a>(value: &'a mut f32, text: &str) -> Slider<'a> {
+    Slider::new(value, -1.0..=1.0).custom_formatter(|v, _| format!("{:+.0}", v * 100.0)).text(text.to_owned())
+}
+
+/// The window with the settings of the filter being adjusted.
+pub(crate) fn filter_window(ctx: &egui::Context, frame: &Frame<'_>, actions: &mut Vec<Action>) {
+    let Some(current) = frame.filter else { return };
+    let mut filter = current;
+    egui::Window::new(filter_name(filter))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 48.0])
+        .show(ctx, |ui| {
+            match &mut filter {
+                Filter::BrightnessContrast { brightness, contrast } => {
+                    ui.add(signed_slider(brightness, "Brillo"));
+                    ui.add(signed_slider(contrast, "Contraste"));
+                }
+                Filter::HueSaturation { hue, saturation, lightness } => {
+                    ui.add(Slider::new(hue, -180.0..=180.0).suffix("°").fixed_decimals(0).text("Tono"));
+                    ui.add(signed_slider(saturation, "Saturación"));
+                    ui.add(signed_slider(lightness, "Luminosidad"));
+                }
+                Filter::Posterize { levels } => {
+                    ui.add(Slider::new(levels, Filter::POSTERIZE_LEVELS).text("Niveles"));
+                }
+                Filter::Blur { radius } => {
+                    let slider = Slider::new(radius, 0.0..=Filter::MAX_BLUR_RADIUS).logarithmic(true);
+                    ui.add(slider.suffix(" px").fixed_decimals(0).text("Radio"));
+                }
+                Filter::Sharpen { amount } => {
+                    ui.add(Slider::new(amount, 0.0..=Filter::MAX_SHARPEN).text("Intensidad"));
+                }
+                Filter::Mosaic { size } => {
+                    ui.add(Slider::new(size, Filter::MOSAIC_SIZE).suffix(" px").text("Tamaño"));
+                }
+                Filter::Invert | Filter::Grayscale => {}
+            }
+            if frame.document.selection().is_some() {
+                ui.weak("Solo se filtra la zona seleccionada.");
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("Aplicar").on_hover_text("Intro").clicked() {
+                    actions.push(Action::ApplyFilter);
+                }
+                if ui.button("Cancelar").on_hover_text("Esc").clicked() {
+                    actions.push(Action::CancelFilter);
+                }
+            });
+        });
+    if filter != current {
+        actions.push(Action::SetFilter(filter));
+    }
 }
 
 fn tool_name(tool: Tool) -> (&'static str, &'static str) {

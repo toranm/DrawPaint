@@ -314,6 +314,8 @@ impl State {
             Key::Named(NamedKey::Delete) => Some(Action::ClearSelected),
             Key::Named(NamedKey::Enter) if self.session.is_transforming() => Some(Action::ApplyTransform),
             Key::Named(NamedKey::Escape) if self.session.is_transforming() => Some(Action::CancelTransform),
+            Key::Named(NamedKey::Enter) if self.session.is_filtering() => Some(Action::ApplyFilter),
+            Key::Named(NamedKey::Escape) if self.session.is_filtering() => Some(Action::CancelFilter),
             _ => None,
         };
         if let Some(action) = named.filter(|_| !repeat) {

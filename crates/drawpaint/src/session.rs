@@ -9,7 +9,8 @@ use dp_brush::{Dab, StrokeBuilder};
 use std::sync::Arc;
 
 use dp_core::{
-    Document, Edit, Guides, History, Layer, LayerId, Mask, Rect, Ruler, Shape, Snapshot, ViewTransform,
+    Document, Edit, Filter, Guides, History, Layer, LayerId, Mask, Rect, Ruler, Shape, Snapshot,
+    ViewTransform,
 };
 use dp_input::{DeviceKind, Phase, PointerSample};
 use dp_render::{CanvasRenderer, Preview, StrokeStyle};
@@ -228,6 +229,8 @@ pub struct Session {
     guides: Guides,
     guide_drag: Option<GuideHandle>,
     transform: Option<Transform>,
+    /// The filter being adjusted, and the layer it will be applied to.
+    filter: Option<(LayerId, Filter)>,
     clipboard: Option<Clipboard>,
     dab_scratch: Vec<Dab>,
     copy_scratch: Vec<Dab>,
@@ -283,6 +286,7 @@ impl Session {
             guides,
             guide_drag: None,
             transform: None,
+            filter: None,
             clipboard: None,
             dab_scratch: Vec::new(),
             copy_scratch: Vec::new(),
@@ -321,6 +325,10 @@ impl Session {
 
     pub fn is_transforming(&self) -> bool {
         self.transform.is_some()
+    }
+
+    pub fn is_filtering(&self) -> bool {
+        self.filter.is_some()
     }
 
     /// Corners of the content being transformed, in canvas coordinates.
@@ -709,6 +717,7 @@ impl Session {
             pointer,
             guides: self.guides,
             transforming: self.transform.is_some(),
+            filter: self.filter.map(|(_, filter)| filter),
             can_paste: self.clipboard.is_some(),
             recovery: self.recovery.as_ref().map(|(_, description)| description.as_str()),
             timelapse: self
@@ -739,6 +748,10 @@ impl Session {
     /// Handles one pointer sample with the active tool.
     pub fn pointer(&mut self, sample: &PointerSample, context: PointerContext, ui: &mut UiState) {
         let pos = self.view.to_canvas(sample.pos);
+        if self.filter.is_some() {
+            // The picture stays as it is until the filter is settled.
+            return;
+        }
         if self.transform.is_some() {
             // While content is lifted, the pointer only manipulates it.
             self.transform_pointer(pos, sample.phase, context);
@@ -1249,6 +1262,32 @@ impl Session {
         self.composite_dirty = true;
     }
 
+    // --- Filters -------------------------------------------------------------
+
+    /// Starts showing the active layer through `filter`, to be adjusted.
+    fn begin_filter(&mut self, filter: Filter) {
+        let Some(layer) = self.paintable_layer() else { return };
+        self.filter = Some((layer.id, filter.sanitized()));
+        self.composite_dirty = true;
+    }
+
+    /// Makes the filter being adjusted permanent, as one undoable step.
+    fn apply_filter(&mut self) {
+        let Some((layer, filter)) = self.filter.take() else { return };
+        self.composite_dirty = true;
+        if filter.is_identity() {
+            return;
+        }
+        let before = self.renderer.commit_filter(layer, filter);
+        let bounds = self.renderer.bounds();
+        if self.renderer.pixels().read_rect(layer, bounds) == before {
+            // An empty layer, say: nothing to undo.
+            return;
+        }
+        self.history.record(Edit::Pixels { layer, snapshot: Snapshot::new(bounds, &before) });
+        self.mark_modified();
+    }
+
     // --- Fill and selection ----------------------------------------------
 
     /// The area of similar colour around `seed`, judged on the whole picture
@@ -1548,6 +1587,22 @@ impl Session {
                 self.cancel_transform();
                 return;
             }
+            Action::ApplyFilter => {
+                self.apply_filter();
+                return;
+            }
+            Action::CancelFilter => {
+                self.filter = None;
+                self.composite_dirty = true;
+                return;
+            }
+            Action::SetFilter(filter) => {
+                if let Some((_, current)) = &mut self.filter {
+                    *current = filter.sanitized();
+                    self.composite_dirty = true;
+                }
+                return;
+            }
             // Adjustments to the transform in progress must not end it.
             Action::RotateTransform(degrees) => {
                 if let Some(transform) = &mut self.transform {
@@ -1571,8 +1626,9 @@ impl Session {
         if !view_only {
             self.finish_stroke();
             // Anything else acts on the layers as they are, so content
-            // being transformed is put down first.
+            // being transformed is put down first, and so is a filter.
             self.apply_transform();
+            self.apply_filter();
         }
         let center = vec2(canvas_rect.center().x, canvas_rect.center().y);
         let changed = match action {
@@ -1600,6 +1656,11 @@ impl Session {
             }
             Action::DuplicateLayer(id) => self.duplicate_layer(id),
             Action::MergeDown(id) => self.merge_down(id),
+            Action::BeginFilter(filter) => {
+                self.begin_filter(filter);
+                false
+            }
+            Action::ApplyFilter | Action::CancelFilter | Action::SetFilter(_) => false,
             Action::SetGuides(guides) => {
                 self.guides = guides;
                 self.guide_drag = None;
@@ -1781,6 +1842,7 @@ impl Session {
         self.guide_drag = None;
         self.guides = Guides::centered(self.document.width(), self.document.height());
         self.transform = None;
+        self.filter = None;
         self.fit_pending = true;
         self.composite_dirty = true;
     }
@@ -1921,7 +1983,8 @@ impl Session {
     fn composite(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let stroke = self.stroke.as_ref().map(|stroke| (stroke.layer, Preview::Stroke(stroke.style)));
         let lifted = self.transform.as_ref().map(|t| (t.layer, Preview::Floating(t.matrix())));
-        self.renderer.composite(encoder, &self.document, stroke.or(lifted));
+        let filtered = self.filter.map(|(layer, filter)| (layer, Preview::Filter(filter)));
+        self.renderer.composite(encoder, &self.document, stroke.or(lifted).or(filtered));
         self.composite_dirty = false;
     }
 
@@ -3259,5 +3322,62 @@ mod tests {
         let pixels = flat(&mut session);
         assert_eq!(pixel(&pixels, 12, 42), BLUE);
         assert_eq!(pixel(&pixels, 51, 42), BLUE);
+    }
+    #[test]
+    fn filters_preview_apply_cancel_and_undo() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        hard_brush(&mut ui, [1.0, 0.0, 0.0]);
+        draw_line(&mut session, &mut ui, 20.0);
+        let invert = dp_core::Filter::Invert;
+        const CYAN: [u8; 4] = [0, 255, 255, 255];
+
+        // While adjusting, the picture shows the filter but nothing is done.
+        session.apply(Action::BeginFilter(invert), CANVAS_AREA);
+        assert!(session.is_filtering() && session.frame(PointerInfo::default(), 4096).filter.is_some());
+        assert_eq!(pixel(&flat_with_preview(&mut session), 30, 20), CYAN);
+        // The pointer does not paint meanwhile.
+        draw_line(&mut session, &mut ui, 40.0);
+        assert_eq!(pixel(&flat_with_preview(&mut session), 30, 40), WHITE);
+        session.apply(Action::CancelFilter, CANVAS_AREA);
+        assert!(!session.is_filtering());
+        assert_eq!(pixel(&flat(&mut session), 30, 20), RED);
+
+        // Changing the settings changes the preview; applying is one step.
+        session.apply(Action::BeginFilter(dp_core::Filter::Posterize { levels: 4 }), CANVAS_AREA);
+        session.apply(Action::SetFilter(invert), CANVAS_AREA);
+        assert_eq!(pixel(&flat_with_preview(&mut session), 30, 20), CYAN);
+        session.apply(Action::ApplyFilter, CANVAS_AREA);
+        assert!(!session.is_filtering());
+        assert_eq!(pixel(&flat(&mut session), 30, 20), CYAN);
+        assert_eq!(pixel(&flat(&mut session), 30, 40), WHITE);
+        session.apply(Action::Undo, CANVAS_AREA);
+        assert_eq!(pixel(&flat(&mut session), 30, 20), RED);
+        session.apply(Action::Redo, CANVAS_AREA);
+        assert_eq!(pixel(&flat(&mut session), 30, 20), CYAN);
+
+        // A neutral filter leaves no undo step.
+        session.apply(Action::BeginFilter(dp_core::Filter::ALL[0]), CANVAS_AREA);
+        session.apply(Action::ApplyFilter, CANVAS_AREA);
+        session.apply(Action::Undo, CANVAS_AREA);
+        assert_eq!(pixel(&flat(&mut session), 30, 20), RED);
+        session.apply(Action::Redo, CANVAS_AREA);
+        // Another action settles a filter that is still open.
+        session.apply(Action::BeginFilter(dp_core::Filter::Grayscale), CANVAS_AREA);
+        session.apply(Action::AddLayer, CANVAS_AREA);
+        assert!(!session.is_filtering());
+        session.apply(Action::Undo, CANVAS_AREA);
+        let [r, g, b, _] = pixel(&flat(&mut session), 30, 20);
+        assert!(r == g && g == b, "{r} {g} {b}");
+        session.apply(Action::Undo, CANVAS_AREA);
+        assert_eq!(pixel(&flat(&mut session), 30, 20), CYAN);
+
+        // Only the selection is filtered.
+        ui.tool = Tool::SelectRect;
+        drag(&mut session, &mut ui, (0.0, 0.0), (30.0, 48.0), Combine::Replace);
+        session.apply(Action::BeginFilter(invert), CANVAS_AREA);
+        session.apply(Action::ApplyFilter, CANVAS_AREA);
+        let pixels = flat(&mut session);
+        assert_ne!(pixel(&pixels, 20, 20), pixel(&pixels, 40, 20));
     }
 }

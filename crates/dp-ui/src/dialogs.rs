@@ -3,6 +3,7 @@ use egui::{Id, Modal};
 use crate::{Action, Frame, UiState};
 
 pub(crate) fn show(ctx: &egui::Context, state: &mut UiState, frame: &Frame<'_>, actions: &mut Vec<Action>) {
+    crate::panels::filter_window(ctx, frame, actions);
     // One modal at a time, most urgent first.
     if let Some(error) = frame.error {
         Modal::new(Id::unique("error")).show(ctx, |ui| {

@@ -1,8 +1,9 @@
 use dp_brush::Dab;
-use dp_core::{Document, Layer, LayerId, Mask, PixelStore, Rect};
+use dp_core::{Document, Filter, Layer, LayerId, Mask, PixelStore, Rect};
 use glam::{Affine2, Vec2};
 
 use crate::compositor::{Blend, Group, LayerCompositor, Source};
+use crate::filter::FilterPass;
 use crate::floating::FloatingLayer;
 use crate::pixels::LayerPixels;
 use crate::present::CanvasPresenter;
@@ -20,6 +21,8 @@ pub enum Preview {
     /// Floating content placed by this matrix, from its texels to canvas
     /// pixels.
     Floating(Affine2),
+    /// The layer seen through a filter that is still being adjusted.
+    Filter(Filter),
 }
 
 /// Everything on the GPU that belongs to one document: its layers, the
@@ -34,6 +37,7 @@ pub struct CanvasRenderer {
     pixels: LayerPixels,
     stroke: StrokeLayer,
     floating: FloatingLayer,
+    filter: FilterPass,
     compositor: LayerCompositor,
     presenter: CanvasPresenter,
     selection_texture: wgpu::Texture,
@@ -77,6 +81,7 @@ impl CanvasRenderer {
             pixels,
             stroke: StrokeLayer::new(device, queue, size),
             floating: FloatingLayer::new(device),
+            filter: FilterPass::new(device, size),
             compositor,
             presenter,
             selection_texture,
@@ -181,6 +186,30 @@ impl CanvasRenderer {
         self.floating.clear();
     }
 
+    /// Applies `filter` to `layer` permanently, within the selection if
+    /// there is one, and returns the layer's pixels from before, for undo.
+    pub fn commit_filter(&mut self, layer: LayerId, filter: Filter) -> Vec<u8> {
+        let bounds = self.bounds();
+        let before = self.pixels.read_rect(layer, bounds);
+        if let Some(target) = self.pixels.get(layer) {
+            let selection = self.has_selection.then_some(&self.selection);
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            let preview = self.stroke.preview();
+            self.filter.render(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &target.view,
+                preview,
+                selection,
+                filter,
+            );
+            self.stroke.commit(&mut encoder, &target.texture, bounds);
+            self.queue.submit([encoder.finish()]);
+        }
+        before
+    }
+
     /// Flattens the visible layers. `preview` names the layer being worked
     /// on, if any, so the work in progress shows in place.
     pub fn composite(
@@ -205,6 +234,19 @@ impl CanvasRenderer {
                             target,
                             &layer.view,
                             float_to_canvas,
+                        );
+                    }
+                    Preview::Filter(filter) => {
+                        let selection = self.has_selection.then_some(&self.selection);
+                        let target = self.stroke.preview();
+                        self.filter.render(
+                            &self.device,
+                            &self.queue,
+                            encoder,
+                            &layer.view,
+                            target,
+                            selection,
+                            filter,
                         );
                     }
                 }
