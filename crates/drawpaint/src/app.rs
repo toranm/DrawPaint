@@ -73,6 +73,13 @@ impl ApplicationHandler for App {
     }
 }
 
+/// A recent drawing as the gallery shows it.
+struct GalleryEntry {
+    path: std::path::PathBuf,
+    name: String,
+    texture: Option<egui::TextureHandle>,
+}
+
 enum Drag {
     None,
     Pan { last: Vec2 },
@@ -87,6 +94,7 @@ struct State {
 
     session: Session,
     ui: UiState,
+    gallery: Vec<GalleryEntry>,
     /// Canvas area in physical pixels, from the last UI pass.
     canvas_rect: egui::Rect,
     /// Window title last sent to the system.
@@ -126,10 +134,17 @@ impl State {
             egui_wgpu::Renderer::new(&gpu.device, gpu.config.format, egui_wgpu::RendererOptions::default());
 
         let mut session = Session::new(&gpu.device, &gpu.queue, gpu.config.format)?;
-        // A document or image passed on the command line opens at startup.
-        if let Some(path) = std::env::args_os().nth(1) {
-            session.open_at_startup(std::path::Path::new(&path));
+        if let Some(dir) = crate::autosave::data_dir() {
+            session.enable_recent(&dir.join("recent.json"));
         }
+        // A document or image passed on the command line opens at startup;
+        // otherwise the recent drawings are offered.
+        let opened = std::env::args_os().nth(1);
+        if let Some(path) = &opened {
+            session.open_at_startup(std::path::Path::new(path));
+        }
+        let ui =
+            UiState { gallery_open: opened.is_none() && !session.recent().is_empty(), ..Default::default() };
         match crate::autosave::default_dir() {
             Some(dir) => session.enable_autosave(&dir),
             None => tracing::warn!("no user data folder found; recovery copies are disabled"),
@@ -146,7 +161,8 @@ impl State {
             egui_state,
             egui_renderer,
             session,
-            ui: UiState::default(),
+            ui,
+            gallery: Vec::new(),
             canvas_rect: egui::Rect::NOTHING,
             title: String::new(),
             pointer: PointerInput::new(native_pen),
@@ -389,7 +405,31 @@ impl State {
         self.window.request_redraw();
     }
 
+    /// Keeps the gallery entries in step with the list of recent drawings,
+    /// reading thumbnails only when the list changes.
+    fn refresh_gallery(&mut self) {
+        let recent = self.session.recent();
+        if self.gallery.iter().map(|entry| &entry.path).eq(recent.iter()) {
+            return;
+        }
+        self.gallery = recent
+            .iter()
+            .map(|path| {
+                let name =
+                    path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                // A drawing without a readable preview still gets its entry.
+                let texture = dp_io::read_thumbnail(path).ok().flatten().map(|thumbnail| {
+                    let size = [thumbnail.width as usize, thumbnail.height as usize];
+                    let image = egui::ColorImage::from_rgba_unmultiplied(size, &thumbnail.pixels);
+                    self.egui_ctx.load_texture(name.clone(), image, egui::TextureOptions::LINEAR)
+                });
+                GalleryEntry { path: path.clone(), name, texture }
+            })
+            .collect();
+    }
+
     fn redraw(&mut self) {
+        self.refresh_gallery();
         let pixels_per_point = egui_winit::pixels_per_point(&self.egui_ctx, &self.window);
         let last = self.pointer.last_sample();
         let pointer_info = PointerInfo {
@@ -406,7 +446,19 @@ impl State {
         let raw_input = self.egui_state.take_egui_input(&self.window);
         let mut ui_output = None;
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
-            let frame = self.session.frame(pointer_info, max_side);
+            let gallery: Vec<dp_ui::GalleryItem<'_>> = self
+                .gallery
+                .iter()
+                .map(|entry| dp_ui::GalleryItem {
+                    name: &entry.name,
+                    thumbnail: entry
+                        .texture
+                        .as_ref()
+                        .map(|texture| (texture.id(), texture.size_vec2().into())),
+                })
+                .collect();
+            let mut frame = self.session.frame(pointer_info, max_side);
+            frame.gallery = &gallery;
             ui_output = Some(dp_ui::show(ui, &mut self.ui, &frame));
             let painter = ui.ctx().layer_painter(egui::LayerId::background());
             if let Some(outline) = self.session.selection_preview() {

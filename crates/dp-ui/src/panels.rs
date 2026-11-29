@@ -24,6 +24,9 @@ pub(crate) fn menu_bar(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>
                     state.new_canvas = Some([document.width(), document.height()]);
                 }
                 menu_item(ui, actions, "Abrir…", "Ctrl+O", Action::Open);
+                if ui.add_enabled(!frame.gallery.is_empty(), Button::new("Galería…")).clicked() {
+                    state.gallery_open = true;
+                }
                 ui.separator();
                 menu_item(ui, actions, "Guardar", "Ctrl+S", Action::Save);
                 menu_item(ui, actions, "Guardar como…", "Ctrl+Mayús+S", Action::SaveAs);

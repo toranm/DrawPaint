@@ -42,10 +42,18 @@ struct Task {
 /// confirmation first.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Guarded {
-    New { width: u32, height: u32 },
+    New {
+        width: u32,
+        height: u32,
+    },
     Open,
+    /// Open the drawing at this position of the recent list.
+    OpenRecent(usize),
     Close,
 }
+
+/// How many recently used drawings are remembered.
+const MAX_RECENT: usize = 24;
 
 /// How a new selection combines with the existing one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -192,6 +200,10 @@ pub struct Session {
     /// A recovery copy from an earlier run, offered to the user, with its
     /// description.
     recovery: Option<(Recovery, String)>,
+    /// Drawings opened or saved lately, most recent first.
+    recent: Vec<PathBuf>,
+    /// Where the recent list is kept between runs.
+    recent_file: Option<PathBuf>,
     timelapse: Option<Recorder>,
     /// Changes not yet in a timelapse frame.
     timelapse_pending: bool,
@@ -234,6 +246,8 @@ impl Session {
             autosave: None,
             autosave_pending: false,
             recovery: None,
+            recent: Vec::new(),
+            recent_file: None,
             timelapse: None,
             timelapse_pending: false,
             task: None,
@@ -327,6 +341,56 @@ impl Session {
                 }
             }
         }
+    }
+
+    // --- Recent drawings ------------------------------------------------------
+
+    /// Remembers recently used drawings in `file`, and loads the list kept
+    /// there. Drawings that no longer exist are dropped.
+    pub fn enable_recent(&mut self, file: &Path) {
+        let stored =
+            std::fs::read(file).ok().and_then(|json| serde_json::from_slice::<Vec<PathBuf>>(&json).ok());
+        self.recent = stored.unwrap_or_default().into_iter().filter(|path| path.is_file()).collect();
+        self.recent.truncate(MAX_RECENT);
+        self.recent_file = Some(file.to_owned());
+    }
+
+    /// Drawings opened or saved lately, most recent first.
+    pub fn recent(&self) -> &[PathBuf] {
+        &self.recent
+    }
+
+    /// Puts `path` at the front of the recent list.
+    fn note_recent(&mut self, path: &Path) {
+        // The same file reached through different spellings is one entry.
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        self.recent.retain(|other| *other != path);
+        self.recent.insert(0, path);
+        self.recent.truncate(MAX_RECENT);
+        self.store_recent();
+    }
+
+    fn store_recent(&self) {
+        let Some(file) = &self.recent_file else { return };
+        let result = file
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(file, serde_json::to_vec_pretty(&self.recent).unwrap_or_default()));
+        if let Err(error) = result {
+            // Forgetting the list is a nuisance, not a reason to interrupt.
+            tracing::warn!("could not store the list of recent drawings: {error}");
+        }
+    }
+
+    fn open_recent(&mut self, index: usize) -> anyhow::Result<()> {
+        let Some(path) = self.recent.get(index).cloned() else { return Ok(()) };
+        let result = self.open_path(&path);
+        if result.is_err() && !path.is_file() {
+            // It was moved or deleted: stop offering it.
+            self.recent.retain(|other| *other != path);
+            self.store_recent();
+        }
+        result
     }
 
     // --- Timelapse ----------------------------------------------------------
@@ -511,6 +575,7 @@ impl Session {
                 .timelapse
                 .as_ref()
                 .map(|recorder| TimelapseInfo { recording: recorder.recording, frames: recorder.count() }),
+            gallery: &[],
             busy: self.task.as_ref().map(|task| task.label),
             notice: self.notice.as_deref(),
             confirm_unsaved: self.awaiting_confirmation.is_some(),
@@ -1370,6 +1435,10 @@ impl Session {
                 self.guarded(Guarded::Open);
                 false
             }
+            Action::OpenRecent(index) => {
+                self.guarded(Guarded::OpenRecent(index));
+                false
+            }
             Action::Save => {
                 self.save(false);
                 false
@@ -1412,6 +1481,7 @@ impl Session {
             }
             Guarded::New { width, height } => self.new_document(width, height),
             Guarded::Open => self.open(),
+            Guarded::OpenRecent(index) => self.open_recent(index),
         };
         self.report(result);
     }
@@ -1491,6 +1561,7 @@ impl Session {
             let loaded = dp_io::load_document(path, max)
                 .with_context(|| format!("No se pudo abrir {}", path.display()))?;
             self.set_document(loaded.document, &loaded.layers, Some(path.to_owned()));
+            self.note_recent(path);
             if let Some(recorder) = &mut self.timelapse {
                 // Carry on from the frames saved with the document. Without
                 // them the document still opens; only its history is lost.
@@ -1529,6 +1600,7 @@ impl Session {
         let result = self.save_to(&path);
         let saved = self.report(result).is_some();
         if saved {
+            self.note_recent(&path);
             self.path = Some(path);
             self.modified = false;
             self.clear_autosave();
@@ -2728,6 +2800,58 @@ mod tests {
         assert_eq!(flat(&mut session), image);
         // A recovery copy only reads back the layers that have pixels.
         assert_eq!(session.snapshot().layers.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recent_drawings_are_remembered_between_runs() {
+        let Some((_turn, mut session)) = session() else { return };
+        let dir = temp_dir("recent");
+        std::fs::create_dir_all(&dir).unwrap();
+        let list = dir.join("recent.json");
+        session.enable_recent(&list);
+        assert!(session.recent().is_empty());
+        let mut ui = UiState::default();
+
+        // Opening a drawing puts it at the front; so does opening it again.
+        let (first, second) = (dir.join("one.dpaint"), dir.join("two.dpaint"));
+        draw_line(&mut session, &mut ui, 12.0);
+        session.save_to(&first).unwrap();
+        session.save_to(&second).unwrap();
+        session.open_path(&first).unwrap();
+        session.open_path(&second).unwrap();
+        session.open_path(&first).unwrap();
+        let names = |session: &Session| -> Vec<String> {
+            session.recent().iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(names(&session), ["one.dpaint", "two.dpaint"]);
+        // Plain images are not drawings to come back to.
+        let image = dir.join("flat.png");
+        session.export_to(&image).unwrap();
+        session.open_path(&image).unwrap();
+        assert_eq!(names(&session), ["one.dpaint", "two.dpaint"]);
+
+        // The next run finds the list, minus anything that has gone.
+        std::fs::remove_file(&first).unwrap();
+        let mut next = Session::new(&session.device, &session.queue, dp_render::CANVAS_FORMAT).unwrap();
+        next.enable_recent(&list);
+        assert_eq!(names(&next), ["two.dpaint"]);
+
+        // Opening from the gallery, with unsaved work protected as usual.
+        draw_line(&mut next, &mut ui, 30.0);
+        next.apply(Action::OpenRecent(0), CANVAS_AREA);
+        assert!(next.is_blocked() && next.file_name().is_none(), "asks before discarding");
+        next.apply(Action::UnsavedDiscard, CANVAS_AREA);
+        assert_eq!(next.file_name(), Some("two.dpaint"));
+
+        // A drawing that vanished is reported and dropped from the list.
+        std::fs::remove_file(&second).unwrap();
+        next.apply(Action::OpenRecent(0), CANVAS_AREA);
+        assert!(next.error.take().is_some());
+        assert!(next.recent().is_empty());
+        // An index with nothing behind it does nothing.
+        next.apply(Action::OpenRecent(5), CANVAS_AREA);
+        assert!(next.error.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

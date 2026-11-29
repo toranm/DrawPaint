@@ -56,6 +56,8 @@ pub(crate) fn show(ctx: &egui::Context, state: &mut UiState, frame: &Frame<'_>, 
                 }
             });
         });
+    } else if state.gallery_open && state.new_canvas.is_none() {
+        gallery(ctx, state, frame, actions);
     } else if let Some(size) = &mut state.new_canvas {
         let max = frame.max_canvas_side;
         let mut close = false;
@@ -85,4 +87,64 @@ pub(crate) fn show(ctx: &egui::Context, state: &mut UiState, frame: &Frame<'_>, 
             state.new_canvas = None;
         }
     }
+}
+
+/// Side of a gallery thumbnail, in points.
+const THUMBNAIL_SIDE: f32 = 128.0;
+const GALLERY_COLUMNS: usize = 4;
+
+/// The recent drawings as a grid of thumbnails to pick from.
+fn gallery(ctx: &egui::Context, state: &mut UiState, frame: &Frame<'_>, actions: &mut Vec<Action>) {
+    Modal::new(Id::unique("gallery")).show(ctx, |ui| {
+        ui.heading("Tus dibujos");
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+            egui::Grid::new("gallery_grid").spacing([12.0, 12.0]).show(ui, |ui| {
+                for (index, item) in frame.gallery.iter().enumerate() {
+                    ui.vertical(|ui| {
+                        ui.set_width(THUMBNAIL_SIDE);
+                        let clicked = match item.thumbnail {
+                            Some((texture, [width, height])) => {
+                                // Fit the picture in the square, keeping its shape.
+                                let scale = THUMBNAIL_SIDE / width.max(height).max(1.0);
+                                let size = egui::vec2(width * scale, height * scale);
+                                let image = egui::load::SizedTexture::new(texture, size);
+                                ui.add_sized([THUMBNAIL_SIDE, THUMBNAIL_SIDE], egui::Button::image(image))
+                                    .clicked()
+                            }
+                            None => ui
+                                .add_sized(
+                                    [THUMBNAIL_SIDE, THUMBNAIL_SIDE],
+                                    egui::Button::new("Sin vista previa"),
+                                )
+                                .clicked(),
+                        };
+                        ui.add(egui::Label::new(item.name).truncate());
+                        if clicked {
+                            actions.push(Action::OpenRecent(index));
+                            state.gallery_open = false;
+                        }
+                    });
+                    if (index + 1) % GALLERY_COLUMNS == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("Lienzo nuevo…").clicked() {
+                let document = frame.document;
+                state.new_canvas = Some([document.width(), document.height()]);
+                state.gallery_open = false;
+            }
+            if ui.button("Abrir otro…").clicked() {
+                actions.push(Action::Open);
+                state.gallery_open = false;
+            }
+            if ui.button("Cerrar").clicked() {
+                state.gallery_open = false;
+            }
+        });
+    });
 }

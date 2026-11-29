@@ -2,12 +2,13 @@
 
 App de dibujo y pintura digital open source, escrita en Rust, para Windows y Linux. Su flujo de trabajo está inspirado en las apps de ilustración para tableta: pinceles sensibles a la presión, capas, reglas, estabilizador y timelapse.
 
-> **Estado: v0.1, con la fase 2 del plan a medias.** Ya se puede hacer un dibujo completo, guardarlo y reabrirlo, pero faltan herramientas (degradado, reglas, texto, autoguardado…). El camino hasta la 1.0 está en [docs/PLAN.md](docs/PLAN.md).
+> **Estado: fase 2 del plan completa, pendiente de publicar como v0.2.** Ya se puede hacer un dibujo completo, guardarlo y reabrirlo, pero faltan herramientas (reglas, formas, texto, filtros…). El camino hasta la 1.0 está en [docs/PLAN.md](docs/PLAN.md).
 
 ## Qué hay ahora
 
-- **Pinceles**: pluma, lápiz, aerógrafo, rotulador y borrador, con tamaño, opacidad, flujo, dureza, estabilizador y curva de presión ajustables.
-- **Capas**: crear, duplicar, borrar, fusionar, reordenar, ocultar, renombrar, opacidad, 17 modos de fusión, recorte a la capa inferior y bloqueo de alfa.
+- **Pinceles**: pluma, lápiz, aerógrafo, rotulador, borrador, difumino y desenfoque, con tamaño, opacidad, flujo, dureza, estabilizador y curva de presión ajustables.
+- **Capas**: crear, duplicar, borrar, fusionar, reordenar, ocultar, renombrar, opacidad, 17 modos de fusión, recorte a la capa inferior y bloqueo de alfa. **Carpetas** para agruparlas, con su propia opacidad y modo de fusión.
+- **Galería de inicio** con los dibujos recientes y sus miniaturas.
 - **Degradado** lineal o radial.
 - **Cubo de relleno** con tolerancia, referencia a todas las capas o solo a la activa, y expansión bajo el borde de las líneas.
 - **Selección**: rectángulo, lazo y varita mágica; añadir, quitar, invertir. Pinceles, cubo y borrado respetan la selección.
@@ -55,7 +56,7 @@ También se puede abrir un archivo pasándolo como argumento: `drawpaint dibujo.
 
 ## Aviso de Windows al ejecutar
 
-El ejecutable no está firmado, así que Windows SmartScreen avisa la primera vez que se abre una copia descargada con el navegador. Para evitarlo, antes de descomprimir el zip: clic derecho → *Propiedades* → marcar *Desbloquear* → *Aceptar*. Compilar la app en el propio equipo tampoco produce el aviso.
+El ejecutable no está firmado, así que Windows SmartScreen avisa la primera vez que se abre una copia descargada con el navegador. Para evitarlo, antes de descomprimir el zip: clic derecho → *Propiedades* → marcar *Desbloquear* → *Aceptar*. Compilar la app en el propio equipo tampoco produce el aviso. La firma de las versiones publicadas está preparada pero pendiente de alta: ver [docs/SIGNING.md](docs/SIGNING.md).
 
 ## Estructura
 

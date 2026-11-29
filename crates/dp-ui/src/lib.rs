@@ -68,6 +68,8 @@ pub struct UiState {
     pub radial_gradient: bool,
     /// Size fields of the "new canvas" dialog while it is open.
     pub new_canvas: Option<[u32; 2]>,
+    /// The gallery of recent drawings is showing.
+    pub gallery_open: bool,
 }
 
 impl Default for UiState {
@@ -80,6 +82,7 @@ impl Default for UiState {
             flood: FloodSettings::default(),
             radial_gradient: false,
             new_canvas: None,
+            gallery_open: false,
         }
     }
 }
@@ -103,6 +106,15 @@ pub struct PointerInfo {
     pub pressure: f32,
     pub tilt_degrees: [f32; 2],
     pub samples_per_second: u32,
+}
+
+/// A recently used drawing, for the gallery.
+#[derive(Debug, Clone, Copy)]
+pub struct GalleryItem<'a> {
+    /// File name without its folder.
+    pub name: &'a str,
+    /// Its thumbnail and size in pixels, if it could be read.
+    pub thumbnail: Option<(egui::TextureId, [f32; 2])>,
 }
 
 /// State of the timelapse recording.
@@ -129,6 +141,8 @@ pub struct Frame<'a> {
     pub transforming: bool,
     /// Something has been copied and can be pasted.
     pub can_paste: bool,
+    /// Recently used drawings, most recent first.
+    pub gallery: &'a [GalleryItem<'a>],
     /// `None` when timelapse recording is unavailable.
     pub timelapse: Option<TimelapseInfo>,
     /// A long task running in the background, named for the status bar.
@@ -154,6 +168,8 @@ pub enum Action {
     Save,
     SaveAs,
     Export,
+    /// Opens the drawing at this position of the gallery.
+    OpenRecent(usize),
     Undo,
     Redo,
     FitView,
