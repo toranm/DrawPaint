@@ -85,8 +85,9 @@ pub(crate) struct StrokeLayer {
     instances: wgpu::Buffer,
     capacity: usize,
     pending: Vec<Instance>,
-    /// Centre of the last dab queued, to give the next one its step.
-    last_center: Option<[f32; 2]>,
+    /// Centre of the last dab queued on each track, to give the next one
+    /// its step.
+    last_center: Vec<Option<[f32; 2]>>,
     /// The next render is the first of a stroke.
     fresh: bool,
 }
@@ -191,7 +192,7 @@ impl StrokeLayer {
             instances: Self::instance_buffer(device, Self::INITIAL_CAPACITY),
             capacity: Self::INITIAL_CAPACITY,
             pending: Vec::new(),
-            last_center: None,
+            last_center: Vec::new(),
             fresh: true,
         }
     }
@@ -208,14 +209,17 @@ impl StrokeLayer {
     /// Starts a new stroke, discarding the previous one.
     pub fn begin(&mut self) {
         self.pending.clear();
-        self.last_center = None;
+        self.last_center.clear();
         self.fresh = true;
     }
 
-    pub fn queue(&mut self, dabs: &[Dab]) {
+    pub fn queue(&mut self, track: usize, dabs: &[Dab]) {
+        if self.last_center.len() <= track {
+            self.last_center.resize(track + 1, None);
+        }
         for dab in dabs {
             let center = dab.center.to_array();
-            let last = self.last_center.replace(center).unwrap_or(center);
+            let last = self.last_center[track].replace(center).unwrap_or(center);
             self.pending.push(Instance {
                 center,
                 radius: dab.radius,

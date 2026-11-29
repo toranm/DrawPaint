@@ -351,6 +351,7 @@ impl State {
                 "b" if !repeat => self.ui.select_preset(0),
                 "g" if !repeat => self.ui.tool = Tool::Fill,
                 "d" if !repeat => self.ui.tool = Tool::Gradient,
+                "u" if !repeat => self.ui.tool = Tool::Shape,
                 "m" if !repeat => self.ui.tool = Tool::SelectRect,
                 "l" if !repeat => self.ui.tool = Tool::SelectLasso,
                 "w" if !repeat => self.ui.tool = Tool::SelectWand,
@@ -395,6 +396,7 @@ impl State {
                     Combine::Replace
                 },
                 free_scale: self.modifiers.shift_key(),
+                constrain: self.modifiers.shift_key(),
             };
             self.session.pointer(sample, context, &mut self.ui);
         }
@@ -460,14 +462,42 @@ impl State {
             let mut frame = self.session.frame(pointer_info, max_side);
             frame.gallery = &gallery;
             ui_output = Some(dp_ui::show(ui, &mut self.ui, &frame));
-            let painter = ui.ctx().layer_painter(egui::LayerId::background());
-            if let Some(outline) = self.session.selection_preview() {
-                // The selection being dragged out, drawn in screen space.
-                let points: Vec<egui::Pos2> = outline
-                    .iter()
-                    .map(|point| self.session.view.to_screen(*point) / pixels_per_point)
-                    .map(|point| egui::pos2(point.x, point.y))
-                    .collect();
+            // Overlays stay on the canvas area: guide lines reach far past it.
+            let canvas_area = ui_output.as_ref().map_or(egui::Rect::EVERYTHING, |output| output.canvas_rect);
+            let painter = ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(canvas_area);
+            let to_screen = |point: &Vec2| {
+                let point = self.session.view.to_screen(*point) / pixels_per_point;
+                egui::pos2(point.x, point.y)
+            };
+            let overlay = self.session.guide_overlay(self.ui.tool);
+            let guide_lines = [
+                (&overlay.symmetry, egui::Color32::from_rgb(60, 200, 230)),
+                (&overlay.ruler, egui::Color32::from_rgb(250, 160, 60)),
+            ];
+            for (lines, color) in guide_lines {
+                for line in lines {
+                    let points: Vec<egui::Pos2> = line.iter().map(to_screen).collect();
+                    painter
+                        .add(egui::Shape::line(points.clone(), (2.5, egui::Color32::from_black_alpha(90))));
+                    painter.add(egui::Shape::line(points, (1.0, color)));
+                }
+            }
+            for (handle, anchor) in &overlay.handles {
+                let handle = to_screen(handle);
+                if let Some(anchor) = anchor {
+                    painter.line_segment([to_screen(anchor), handle], (1.0, egui::Color32::WHITE));
+                }
+                let fill = if anchor.is_some() {
+                    egui::Color32::from_rgb(90, 170, 255)
+                } else {
+                    egui::Color32::WHITE
+                };
+                painter.circle_filled(handle, 6.0, fill);
+                painter.circle_stroke(handle, 6.0, (1.0, egui::Color32::BLACK));
+            }
+            for outline in self.session.drag_preview() {
+                // What is being dragged out, drawn in screen space.
+                let points: Vec<egui::Pos2> = outline.iter().map(to_screen).collect();
                 painter.add(egui::Shape::closed_line(points.clone(), (2.0, egui::Color32::BLACK)));
                 painter.add(egui::Shape::closed_line(points, (1.0, egui::Color32::WHITE)));
             }

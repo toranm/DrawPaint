@@ -10,7 +10,7 @@ mod dialogs;
 mod panels;
 
 use dp_brush::BrushParams;
-use dp_core::{Document, LayerId, LayerProps};
+use dp_core::{Document, Guides, LayerId, LayerProps, ShapeKind};
 use dp_input::DeviceKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -21,6 +21,8 @@ pub enum Tool {
     Fill,
     /// Fades the paint colour to nothing along a dragged line.
     Gradient,
+    /// Lines, rectangles and ellipses dragged out with the pointer.
+    Shape,
     SelectRect,
     SelectLasso,
     /// Selects the area of similar colour under the pointer.
@@ -28,8 +30,20 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 6] =
-        [Tool::Brush, Tool::Fill, Tool::Gradient, Tool::SelectRect, Tool::SelectLasso, Tool::SelectWand];
+    pub const ALL: [Tool; 7] = [
+        Tool::Brush,
+        Tool::Fill,
+        Tool::Gradient,
+        Tool::Shape,
+        Tool::SelectRect,
+        Tool::SelectLasso,
+        Tool::SelectWand,
+    ];
+
+    /// Whether rulers and symmetry act on what the tool draws.
+    pub fn uses_guides(self) -> bool {
+        matches!(self, Tool::Brush | Tool::Shape)
+    }
 
     pub fn is_selection(self) -> bool {
         matches!(self, Tool::SelectRect | Tool::SelectLasso | Tool::SelectWand)
@@ -66,6 +80,10 @@ pub struct UiState {
     /// Gradients spread in circles from the start point instead of along
     /// the dragged line.
     pub radial_gradient: bool,
+    pub shape: ShapeKind,
+    /// Closed shapes are filled with colour instead of outlined with the
+    /// brush.
+    pub shape_filled: bool,
     /// Size fields of the "new canvas" dialog while it is open.
     pub new_canvas: Option<[u32; 2]>,
     /// The gallery of recent drawings is showing.
@@ -81,6 +99,8 @@ impl Default for UiState {
             color: [0.1, 0.1, 0.1],
             flood: FloodSettings::default(),
             radial_gradient: false,
+            shape: ShapeKind::default(),
+            shape_filled: false,
             new_canvas: None,
             gallery_open: false,
         }
@@ -137,6 +157,7 @@ pub struct Frame<'a> {
     /// Largest canvas side the graphics device supports.
     pub max_canvas_side: u32,
     pub pointer: PointerInfo,
+    pub guides: Guides,
     /// Layer content is lifted and being moved, scaled or rotated.
     pub transforming: bool,
     /// Something has been copied and can be pasted.
@@ -198,6 +219,8 @@ pub enum Action {
         props: LayerProps,
         finished: bool,
     },
+    /// Changes the rulers and symmetry.
+    SetGuides(Guides),
     SelectAll,
     Deselect,
     InvertSelection,

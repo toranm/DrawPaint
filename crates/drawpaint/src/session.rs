@@ -8,7 +8,9 @@ use anyhow::Context as _;
 use dp_brush::{Dab, StrokeBuilder};
 use std::sync::Arc;
 
-use dp_core::{Document, Edit, History, Layer, LayerId, Mask, Rect, Snapshot, ViewTransform};
+use dp_core::{
+    Document, Edit, Guides, History, Layer, LayerId, Mask, Rect, Ruler, Shape, Snapshot, ViewTransform,
+};
 use dp_input::{DeviceKind, Phase, PointerSample};
 use dp_render::{CanvasRenderer, Preview, StrokeStyle};
 use dp_ui::{Action, FloodSettings, Frame, PointerInfo, TimelapseInfo, Tool, UiState};
@@ -75,6 +77,31 @@ pub struct PointerContext {
     pub combine: Combine,
     /// While scaling a transform, change width and height independently.
     pub free_scale: bool,
+    /// Keep shapes regular: squares, circles and lines at steps of 45°.
+    pub constrain: bool,
+}
+
+/// Screen distance, in pixels, from a guide's centre to its angle handle.
+const GUIDE_KNOB_DISTANCE: f32 = 72.0;
+
+/// A handle of the rulers and symmetry that can be dragged on the canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuideHandle {
+    RulerCenter,
+    RulerAngle,
+    SymmetryCenter,
+    SymmetryAngle,
+}
+
+/// What to draw over the canvas to show the rulers and symmetry, in canvas
+/// coordinates.
+#[derive(Debug, Default)]
+pub struct GuideOverlay {
+    pub ruler: Vec<Vec<Vec2>>,
+    pub symmetry: Vec<Vec<Vec2>>,
+    /// Handles to drag, each with the centre it hangs from if it is an
+    /// angle handle.
+    pub handles: Vec<(Vec2, Option<Vec2>)>,
 }
 
 /// Screen distance, in pixels, within which a transform handle is grabbed.
@@ -170,6 +197,13 @@ struct Stroke {
     style: StrokeStyle,
     /// Bounds of every dab so far, clipped to the canvas.
     rect: Rect,
+    /// Where the stroke began, which decides the line a ruler holds it to.
+    start: Vec2,
+    ruler: Ruler,
+    /// Where symmetry repeats the stroke, besides where it is drawn.
+    copies: Vec<Affine2>,
+    /// The stroke outlines this shape instead of following the pointer.
+    shape: Option<Shape>,
 }
 
 pub struct Session {
@@ -189,9 +223,14 @@ pub struct Session {
     selection_drag: Option<SelectionDrag>,
     /// Start and end of the gradient being dragged out, in canvas pixels.
     gradient_drag: Option<(Vec2, Vec2)>,
+    /// The filled shape being dragged out.
+    fill_drag: Option<Shape>,
+    guides: Guides,
+    guide_drag: Option<GuideHandle>,
     transform: Option<Transform>,
     clipboard: Option<Clipboard>,
     dab_scratch: Vec<Dab>,
+    copy_scratch: Vec<Dab>,
     composite_dirty: bool,
 
     autosave: Option<Autosave>,
@@ -225,6 +264,7 @@ impl Session {
         let side = DEFAULT_CANVAS_SIDE.min(CanvasRenderer::max_side(device));
         let document = Document::new(side, side).context("create the initial canvas")?;
         let renderer = CanvasRenderer::new(device, queue, target_format, &document);
+        let guides = Guides::centered(document.width(), document.height());
         Ok(Self {
             device: device.clone(),
             queue: queue.clone(),
@@ -239,9 +279,13 @@ impl Session {
             stroke: None,
             selection_drag: None,
             gradient_drag: None,
+            fill_drag: None,
+            guides,
+            guide_drag: None,
             transform: None,
             clipboard: None,
             dab_scratch: Vec::new(),
+            copy_scratch: Vec::new(),
             composite_dirty: true,
             autosave: None,
             autosave_pending: false,
@@ -268,7 +312,11 @@ impl Session {
 
     /// Whether a stroke or a selection drag is in progress.
     pub fn is_painting(&self) -> bool {
-        self.stroke.is_some() || self.selection_drag.is_some() || self.gradient_drag.is_some()
+        self.stroke.is_some()
+            || self.selection_drag.is_some()
+            || self.gradient_drag.is_some()
+            || self.fill_drag.is_some()
+            || self.guide_drag.is_some()
     }
 
     pub fn is_transforming(&self) -> bool {
@@ -287,18 +335,109 @@ impl Session {
         self.transform.as_ref().map(|transform| transform.rotate_handle(distance))
     }
 
-    /// Outline of the selection being dragged out, as a closed polygon in
-    /// canvas coordinates.
-    pub fn selection_preview(&self) -> Option<Vec<Vec2>> {
+    /// Outlines of what is being dragged out, as closed polygons in canvas
+    /// coordinates: a selection, a gradient or a filled shape.
+    pub fn drag_preview(&self) -> Vec<Vec<Vec2>> {
         if let Some((start, end)) = self.gradient_drag {
             // A gradient shows as the line it will follow.
-            return Some(vec![start, end]);
+            return vec![vec![start, end]];
         }
-        match self.selection_drag.as_ref()? {
-            SelectionDrag::Rect { start, end, .. } => {
-                Some(vec![*start, vec2(end.x, start.y), *end, vec2(start.x, end.y)])
+        if let Some(shape) = &self.fill_drag {
+            return self.shape_outlines(shape);
+        }
+        match &self.selection_drag {
+            Some(SelectionDrag::Rect { start, end, .. }) => {
+                vec![vec![*start, vec2(end.x, start.y), *end, vec2(start.x, end.y)]]
             }
-            SelectionDrag::Lasso { points, .. } => Some(points.clone()),
+            Some(SelectionDrag::Lasso { points, .. }) => vec![points.clone()],
+            None => Vec::new(),
+        }
+    }
+
+    /// The outline of `shape` and of each copy symmetry makes of it.
+    fn shape_outlines(&self, shape: &Shape) -> Vec<Vec<Vec2>> {
+        let points = shape.points();
+        self.guides
+            .symmetry
+            .transforms()
+            .iter()
+            .map(|copy| points.iter().map(|point| copy.transform_point2(*point)).collect())
+            .collect()
+    }
+
+    // --- Rulers and symmetry ------------------------------------------------
+
+    /// The guides' handles and where they are, the ones drawn on top first.
+    fn guide_handles(&self) -> Vec<(GuideHandle, Vec2)> {
+        let reach = GUIDE_KNOB_DISTANCE / self.view.zoom;
+        let Guides { ruler, symmetry, .. } = self.guides;
+        let mut handles = Vec::new();
+        if ruler.kind.uses_angle() {
+            handles.push((GuideHandle::RulerAngle, ruler.center + Vec2::from_angle(ruler.angle) * reach));
+        }
+        if symmetry.is_on() {
+            let up = Vec2::from_angle(symmetry.angle - std::f32::consts::FRAC_PI_2);
+            handles.push((GuideHandle::SymmetryAngle, symmetry.center + up * reach));
+        }
+        if ruler.is_on() {
+            handles.push((GuideHandle::RulerCenter, ruler.center));
+        }
+        if symmetry.is_on() {
+            handles.push((GuideHandle::SymmetryCenter, symmetry.center));
+        }
+        handles
+    }
+
+    /// What to draw over the canvas for the rulers and symmetry while
+    /// `tool` is in use.
+    pub fn guide_overlay(&self, tool: Tool) -> GuideOverlay {
+        if !tool.uses_guides() || self.transform.is_some() {
+            return GuideOverlay::default();
+        }
+        let reach = self.document.size().length();
+        let Guides { ruler, symmetry, editing } = self.guides;
+        let handles = if editing {
+            let anchored = |(handle, at)| {
+                let anchor = match handle {
+                    GuideHandle::RulerAngle => Some(ruler.center),
+                    GuideHandle::SymmetryAngle => Some(symmetry.center),
+                    GuideHandle::RulerCenter | GuideHandle::SymmetryCenter => None,
+                };
+                (at, anchor)
+            };
+            self.guide_handles().into_iter().map(anchored).collect()
+        } else {
+            Vec::new()
+        };
+        let ruler = if tool == Tool::Brush { ruler.outline(reach) } else { Vec::new() };
+        GuideOverlay { ruler, symmetry: symmetry.outline(reach), handles }
+    }
+
+    /// Moves the guides' handles with the pointer.
+    fn guide_pointer(&mut self, pos: Vec2, phase: Phase, may_start: bool) {
+        match phase {
+            Phase::Down if may_start => {
+                let radius = HANDLE_RADIUS / self.view.zoom;
+                self.guide_drag = self
+                    .guide_handles()
+                    .into_iter()
+                    .find(|(_, at)| at.distance(pos) <= radius)
+                    .map(|(handle, _)| handle);
+            }
+            Phase::Move => {
+                let Guides { ruler, symmetry, .. } = &mut self.guides;
+                match self.guide_drag {
+                    Some(GuideHandle::RulerCenter) => ruler.center = pos,
+                    Some(GuideHandle::SymmetryCenter) => symmetry.center = pos,
+                    Some(GuideHandle::RulerAngle) => ruler.angle = (pos - ruler.center).to_angle(),
+                    Some(GuideHandle::SymmetryAngle) => {
+                        symmetry.angle = (pos - symmetry.center).to_angle() + std::f32::consts::FRAC_PI_2;
+                    }
+                    None => {}
+                }
+            }
+            Phase::Up => self.guide_drag = None,
+            Phase::Down | Phase::Hover => {}
         }
     }
 
@@ -568,6 +707,7 @@ impl Session {
             rotation_degrees: self.view.rotation.to_degrees(),
             max_canvas_side,
             pointer,
+            guides: self.guides,
             transforming: self.transform.is_some(),
             can_paste: self.clipboard.is_some(),
             recovery: self.recovery.as_ref().map(|(_, description)| description.as_str()),
@@ -598,12 +738,24 @@ impl Session {
             self.transform_pointer(pos, sample.phase, context);
             return;
         }
+        if self.guides.editing && self.guides.any_on() && ui.tool.uses_guides() && self.stroke.is_none() {
+            self.guide_pointer(pos, sample.phase, context.may_start);
+            return;
+        }
         match sample.phase {
             Phase::Down if context.may_start && context.pick_color => self.pick_color(pos, ui),
             Phase::Down if context.may_start => match ui.tool {
-                Tool::Brush => self.begin_stroke(pos, sample, ui),
+                Tool::Brush => self.begin_stroke(pos, sample, ui, None),
                 Tool::Fill => self.fill(pos, ui),
                 Tool::Gradient => self.gradient_drag = Some((pos, pos)),
+                Tool::Shape => {
+                    let shape = Shape { kind: ui.shape, start: pos, end: pos, constrain: context.constrain };
+                    if ui.shape_filled && ui.shape.is_closed() {
+                        self.fill_drag = Some(shape);
+                    } else {
+                        self.begin_stroke(pos, sample, ui, Some(shape));
+                    }
+                }
                 Tool::SelectWand => self.select_similar(pos, ui.flood, context.combine),
                 Tool::SelectRect => {
                     let drag = SelectionDrag::Rect { start: pos, end: pos, combine: context.combine };
@@ -616,11 +768,20 @@ impl Session {
             },
             Phase::Move => {
                 if let Some(stroke) = &mut self.stroke {
-                    stroke.builder.extend(pos, sample.pressure, &mut self.dab_scratch);
-                    self.flush_dabs();
+                    if let Some(shape) = &mut stroke.shape {
+                        (shape.end, shape.constrain) = (pos, context.constrain);
+                        self.redraw_shape();
+                    } else {
+                        let pos = stroke.ruler.snap(stroke.start, pos);
+                        stroke.builder.extend(pos, sample.pressure, &mut self.dab_scratch);
+                        self.flush_dabs();
+                    }
                 }
                 if let Some((_, end)) = &mut self.gradient_drag {
                     *end = pos;
+                }
+                if let Some(shape) = &mut self.fill_drag {
+                    (shape.end, shape.constrain) = (pos, context.constrain);
                 }
                 match &mut self.selection_drag {
                     Some(SelectionDrag::Rect { end, .. }) => *end = pos,
@@ -634,6 +795,7 @@ impl Session {
                 self.finish_stroke();
                 self.finish_selection_drag();
                 self.finish_gradient(ui);
+                self.finish_shape_fill(ui);
             }
             Phase::Down | Phase::Hover => {}
         }
@@ -648,6 +810,8 @@ impl Session {
         }
         self.selection_drag = None;
         self.gradient_drag = None;
+        self.fill_drag = None;
+        self.guide_drag = None;
         self.composite_dirty = true;
     }
 
@@ -772,7 +936,9 @@ impl Session {
         self.perform_move(id, folder_index + 1 - own.len(), grandparent)
     }
 
-    fn begin_stroke(&mut self, pos: Vec2, sample: &PointerSample, ui: &UiState) {
+    /// Starts a stroke at `pos`. With `shape`, the stroke outlines it
+    /// instead of following the pointer.
+    fn begin_stroke(&mut self, pos: Vec2, sample: &PointerSample, ui: &UiState, shape: Option<Shape>) {
         self.finish_stroke();
         let Some(layer) = self.paintable_layer() else { return };
         // The eraser end of the pen always erases, whatever the brush is.
@@ -785,41 +951,87 @@ impl Session {
             alpha_lock: layer.props.alpha_lock,
             size: ui.brush.size,
         };
+        // A ruler, like a shape, is followed exactly: smoothing would pull
+        // the stroke off it.
+        let ruler = if shape.is_some() { Ruler::new(Vec2::ZERO) } else { self.guides.ruler };
+        let mut params = ui.brush;
+        if shape.is_some() || ruler.is_on() {
+            params.stabilizer = 0.0;
+        }
+        let copies = self.guides.symmetry.transforms().split_off(1);
         self.renderer.begin_stroke();
-        let builder = StrokeBuilder::begin(ui.brush, pos, sample.pressure, &mut self.dab_scratch);
-        self.stroke = Some(Stroke { builder, layer: layer.id, style, rect: Rect::EMPTY });
-        self.flush_dabs();
+        let builder = StrokeBuilder::begin(params, pos, sample.pressure, &mut self.dab_scratch);
+        let stroke =
+            Stroke { builder, layer: layer.id, style, rect: Rect::EMPTY, start: pos, ruler, copies, shape };
+        self.stroke = Some(stroke);
+        if shape.is_some() {
+            self.redraw_shape();
+        } else {
+            self.flush_dabs();
+        }
     }
 
     /// Sends freshly generated dabs of the stroke in progress to the renderer.
     fn flush_dabs(&mut self) {
-        let Some(rect) = self.stroke.as_ref().map(|stroke| stroke.rect) else { return };
-        let rect = self.queue_dabs(rect);
-        if let Some(stroke) = &mut self.stroke {
-            stroke.rect = rect;
-        }
+        let Some(mut stroke) = self.stroke.take() else { return };
+        stroke.rect = self.queue_dabs(stroke.rect, &stroke.copies);
+        self.stroke = Some(stroke);
     }
 
-    /// Queues the dabs in `dab_scratch` and returns `rect` grown to cover them.
-    fn queue_dabs(&mut self, mut rect: Rect) -> Rect {
-        let bounds = self.renderer.bounds();
-        for dab in &self.dab_scratch {
-            // One pixel of margin for the antialiased edge.
-            rect = rect.union(Rect::around_circle(dab.center, dab.radius + 1.0, bounds));
-        }
-        if !self.dab_scratch.is_empty() {
-            self.renderer.queue_dabs(&self.dab_scratch);
+    /// Draws the shape of the stroke in progress afresh, replacing what the
+    /// stroke held.
+    fn redraw_shape(&mut self) {
+        let Some(mut stroke) = self.stroke.take() else { return };
+        if let Some(shape) = stroke.shape {
+            self.renderer.begin_stroke();
             self.dab_scratch.clear();
+            let points = shape.points();
+            let params = *stroke.builder.params();
+            // Shapes are drawn at full pressure all the way round.
+            let mut outline = StrokeBuilder::begin(params, points[0], 1.0, &mut self.dab_scratch);
+            for point in &points[1..] {
+                outline.extend(*point, 1.0, &mut self.dab_scratch);
+            }
+            // The previous outline may have reached further.
+            stroke.rect = stroke.rect.union(self.queue_dabs(Rect::EMPTY, &stroke.copies));
             self.composite_dirty = true;
         }
+        self.stroke = Some(stroke);
+    }
+
+    /// Queues the dabs in `dab_scratch`, with the `copies` symmetry makes of
+    /// them, and returns `rect` grown to cover them all.
+    fn queue_dabs(&mut self, mut rect: Rect, copies: &[Affine2]) -> Rect {
+        if self.dab_scratch.is_empty() {
+            return rect;
+        }
+        let bounds = self.renderer.bounds();
+        // One pixel of margin for the antialiased edge.
+        let cover =
+            |rect: Rect, dab: &Dab| rect.union(Rect::around_circle(dab.center, dab.radius + 1.0, bounds));
+        rect = self.dab_scratch.iter().fold(rect, cover);
+        self.renderer.queue_dabs(&self.dab_scratch);
+        for (index, copy) in copies.iter().enumerate() {
+            self.copy_scratch.clear();
+            let moved = |dab: &Dab| Dab { center: copy.transform_point2(dab.center), ..*dab };
+            self.copy_scratch.extend(self.dab_scratch.iter().map(moved));
+            rect = self.copy_scratch.iter().fold(rect, cover);
+            self.renderer.queue_dabs_on_track(index + 1, &self.copy_scratch);
+        }
+        self.dab_scratch.clear();
+        self.composite_dirty = true;
         rect
     }
 
     /// Ends the stroke in progress, if any, and makes it undoable.
     fn finish_stroke(&mut self) {
-        let Some(Stroke { builder, layer, style, rect }) = self.stroke.take() else { return };
-        builder.finish(&mut self.dab_scratch);
-        let rect = self.queue_dabs(rect);
+        let Some(Stroke { builder, layer, style, rect, copies, shape, .. }) = self.stroke.take() else {
+            return;
+        };
+        if shape.is_none() {
+            builder.finish(&mut self.dab_scratch);
+        }
+        let rect = self.queue_dabs(rect, &copies);
         if !rect.is_empty() {
             let before = self.renderer.commit_stroke(layer, rect, style);
             self.history.record(Edit::Pixels { layer, snapshot: Snapshot::new(rect, &before) });
@@ -1064,6 +1276,27 @@ impl Session {
         let rect = area.bounds();
         let (color, alpha_lock) = (ui.color, layer.props.alpha_lock);
         self.edit_pixels(layer.id, rect, |pixels| area.paint(rect, pixels, color, 1.0, alpha_lock));
+    }
+
+    /// Fills the dragged shape, and the copies symmetry makes of it, on the
+    /// active layer.
+    fn finish_shape_fill(&mut self, ui: &UiState) {
+        let Some(shape) = self.fill_drag.take() else { return };
+        if shape.is_degenerate() {
+            return;
+        }
+        let Some(layer) = self.paintable_layer() else { return };
+        let bounds = self.renderer.bounds();
+        let mut area = Mask::new(bounds.width, bounds.height);
+        for outline in self.shape_outlines(&shape) {
+            area.union(&Mask::from_polygon(bounds.width, bounds.height, &outline));
+        }
+        if let Some(selection) = self.document.selection() {
+            area.intersect(selection);
+        }
+        let rect = area.bounds();
+        let (color, opacity, alpha_lock) = (ui.color, ui.brush.opacity, layer.props.alpha_lock);
+        self.edit_pixels(layer.id, rect, |pixels| area.paint(rect, pixels, color, opacity, alpha_lock));
     }
 
     fn select_similar(&mut self, pos: Vec2, settings: FloodSettings, combine: Combine) {
@@ -1353,6 +1586,11 @@ impl Session {
             }
             Action::DuplicateLayer(id) => self.duplicate_layer(id),
             Action::MergeDown(id) => self.merge_down(id),
+            Action::SetGuides(guides) => {
+                self.guides = guides;
+                self.guide_drag = None;
+                return;
+            }
             Action::SelectAll => {
                 let bounds = self.renderer.bounds();
                 self.set_selection(Some(Mask::full(bounds.width, bounds.height)));
@@ -1522,6 +1760,9 @@ impl Session {
         self.stroke = None;
         self.selection_drag = None;
         self.gradient_drag = None;
+        self.fill_drag = None;
+        self.guide_drag = None;
+        self.guides = Guides::centered(self.document.width(), self.document.height());
         self.transform = None;
         self.fit_pending = true;
         self.composite_dirty = true;
@@ -1768,8 +2009,13 @@ mod tests {
         ui.color = color;
     }
 
-    const PAINT: PointerContext =
-        PointerContext { may_start: true, pick_color: false, combine: Combine::Replace, free_scale: false };
+    const PAINT: PointerContext = PointerContext {
+        may_start: true,
+        pick_color: false,
+        combine: Combine::Replace,
+        free_scale: false,
+        constrain: false,
+    };
     const PICK: PointerContext = PointerContext { pick_color: true, ..PAINT };
 
     const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -2074,10 +2320,10 @@ mod tests {
         let context = PAINT;
         session.pointer(&sample(Phase::Down, 10.0, 10.0), context, &mut ui);
         session.pointer(&sample(Phase::Move, 40.0, 10.0), context, &mut ui);
-        assert_eq!(session.selection_preview().map(|outline| outline.len()), Some(2));
+        assert_eq!(session.drag_preview()[0].len(), 2);
         session.pointer(&sample(Phase::Move, 10.0, 40.0), context, &mut ui);
         session.pointer(&sample(Phase::Up, 10.0, 40.0), context, &mut ui);
-        assert!(session.selection_preview().is_none());
+        assert!(session.drag_preview().is_empty());
         let selection = session.document.selection().unwrap();
         assert_eq!((selection.get(15, 15), selection.get(35, 35)), (255, 0));
     }
@@ -2675,7 +2921,7 @@ mod tests {
         // Mid-drag the line is previewed and nothing is painted yet.
         session.pointer(&sample(Phase::Down, 10.0, 24.0), PAINT, &mut ui);
         session.pointer(&sample(Phase::Move, 50.0, 24.0), PAINT, &mut ui);
-        assert_eq!(session.selection_preview(), Some(vec![vec2(10.0, 24.0), vec2(50.0, 24.0)]));
+        assert_eq!(session.drag_preview(), vec![vec![vec2(10.0, 24.0), vec2(50.0, 24.0)]]);
         assert_eq!(pixel(&flat(&mut session), 5, 24), WHITE);
         session.pointer(&sample(Phase::Up, 50.0, 24.0), PAINT, &mut ui);
 
@@ -2853,5 +3099,148 @@ mod tests {
         next.apply(Action::OpenRecent(5), CANVAS_AREA);
         assert!(next.error.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    fn guides(session: &mut Session, change: impl FnOnce(&mut Guides)) {
+        let mut guides = session.guides;
+        change(&mut guides);
+        session.apply(Action::SetGuides(guides), CANVAS_AREA);
+    }
+
+    #[test]
+    fn symmetry_repeats_strokes_as_one_undo_step() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        hard_brush(&mut ui, [1.0, 0.0, 0.0]);
+        guides(&mut session, |guides| guides.symmetry.kind = dp_core::SymmetryKind::Mirror);
+
+        // A short stroke on the left appears mirrored on the right.
+        session.pointer(&sample(Phase::Down, 8.0, 10.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Move, 14.0, 10.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Up, 14.0, 10.0), PAINT, &mut ui);
+        let pixels = flat(&mut session);
+        assert_eq!(pixel(&pixels, 10, 10), RED);
+        assert_eq!(pixel(&pixels, 53, 10), RED);
+        assert_eq!(pixel(&pixels, 32, 10), WHITE);
+        assert_eq!(pixel(&pixels, 10, 38), WHITE);
+        session.apply(Action::Undo, CANVAS_AREA);
+        assert!(flat(&mut session).chunks_exact(4).all(|p| p == WHITE));
+
+        // Four-way symmetry reaches every corner.
+        guides(&mut session, |guides| guides.symmetry.kind = dp_core::SymmetryKind::Quad);
+        session.pointer(&sample(Phase::Down, 8.0, 10.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Up, 8.0, 10.0), PAINT, &mut ui);
+        let pixels = flat(&mut session);
+        for (x, y) in [(8, 10), (55, 10), (8, 37), (55, 37)] {
+            assert_eq!(pixel(&pixels, x, y), RED, "{x},{y}");
+        }
+    }
+
+    #[test]
+    fn ruler_keeps_a_wobbly_stroke_straight() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        hard_brush(&mut ui, [1.0, 0.0, 0.0]);
+        ui.brush.size = 4.0;
+        guides(&mut session, |guides| guides.ruler.kind = dp_core::RulerKind::Parallel);
+
+        session.pointer(&sample(Phase::Down, 8.0, 20.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Move, 30.0, 34.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Move, 50.0, 8.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Up, 50.0, 8.0), PAINT, &mut ui);
+        let pixels = flat(&mut session);
+        // The whole stroke stays on the row where it began.
+        assert_eq!(pixel(&pixels, 30, 20), RED);
+        assert_eq!(pixel(&pixels, 49, 20), RED);
+        assert_eq!(pixel(&pixels, 30, 33), WHITE);
+        assert_eq!(pixel(&pixels, 50, 9), WHITE);
+    }
+
+    #[test]
+    fn guide_handles_move_instead_of_painting() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        hard_brush(&mut ui, [1.0, 0.0, 0.0]);
+        guides(&mut session, |guides| {
+            guides.symmetry.kind = dp_core::SymmetryKind::Mirror;
+            guides.editing = true;
+        });
+        assert_eq!(session.guide_overlay(Tool::Brush).handles.len(), 2);
+        assert!(session.guide_overlay(Tool::Fill).symmetry.is_empty());
+
+        // Dragging the centre handle moves the axis and paints nothing.
+        session.pointer(&sample(Phase::Down, 32.0, 24.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Move, 20.0, 30.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Up, 20.0, 30.0), PAINT, &mut ui);
+        assert_eq!(session.guides.symmetry.center, vec2(20.0, 30.0));
+        // Elsewhere on the canvas nothing happens while editing.
+        session.pointer(&sample(Phase::Down, 50.0, 40.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Up, 50.0, 40.0), PAINT, &mut ui);
+        assert!(flat(&mut session).chunks_exact(4).all(|p| p == WHITE));
+        assert!(!session.history.can_undo());
+
+        // Outside editing mode the pointer paints again, around the new axis.
+        guides(&mut session, |guides| guides.editing = false);
+        assert!(session.guide_overlay(Tool::Brush).handles.is_empty());
+        session.pointer(&sample(Phase::Down, 10.0, 10.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Up, 10.0, 10.0), PAINT, &mut ui);
+        let pixels = flat(&mut session);
+        assert_eq!(pixel(&pixels, 10, 10), RED);
+        assert_eq!(pixel(&pixels, 30, 10), RED);
+    }
+
+    #[test]
+    fn shapes_are_outlined_or_filled() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        hard_brush(&mut ui, [1.0, 0.0, 0.0]);
+        ui.brush.size = 3.0;
+        ui.tool = Tool::Shape;
+        ui.shape = dp_core::ShapeKind::Rectangle;
+
+        // Outlined: the edge is painted, the inside is not.
+        session.pointer(&sample(Phase::Down, 10.0, 10.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Move, 50.0, 44.0), PAINT, &mut ui);
+        // Dragging back must leave nothing of the larger outline behind.
+        session.pointer(&sample(Phase::Move, 40.0, 30.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Up, 40.0, 30.0), PAINT, &mut ui);
+        let pixels = flat(&mut session);
+        for (x, y) in [(10, 20), (25, 10), (40, 20), (25, 30)] {
+            assert_eq!(pixel(&pixels, x, y), RED, "{x},{y}");
+        }
+        assert_eq!(pixel(&pixels, 25, 20), WHITE);
+        assert_eq!(pixel(&pixels, 50, 40), WHITE);
+        assert_eq!(pixel(&pixels, 30, 44), WHITE);
+        session.apply(Action::Undo, CANVAS_AREA);
+        assert!(flat(&mut session).chunks_exact(4).all(|p| p == WHITE));
+
+        // Filled, with the constraint: a circle.
+        ui.shape = dp_core::ShapeKind::Ellipse;
+        ui.shape_filled = true;
+        ui.color = [0.0, 0.0, 1.0];
+        let round = PointerContext { constrain: true, ..PAINT };
+        session.pointer(&sample(Phase::Down, 10.0, 10.0), round, &mut ui);
+        session.pointer(&sample(Phase::Move, 30.0, 14.0), round, &mut ui);
+        assert_eq!(session.drag_preview().len(), 1);
+        session.pointer(&sample(Phase::Up, 30.0, 14.0), round, &mut ui);
+        let pixels = flat(&mut session);
+        assert_eq!(pixel(&pixels, 20, 20), BLUE);
+        assert_eq!(pixel(&pixels, 20, 27), BLUE);
+        assert_eq!(pixel(&pixels, 11, 11), WHITE);
+        assert_eq!(pixel(&pixels, 20, 32), WHITE);
+
+        // A click without dragging fills nothing.
+        session.pointer(&sample(Phase::Down, 50.0, 40.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Up, 50.0, 40.0), PAINT, &mut ui);
+        assert_eq!(pixel(&flat(&mut session), 50, 40), WHITE);
+
+        // A straight line, mirrored by symmetry.
+        ui.shape = dp_core::ShapeKind::Line;
+        guides(&mut session, |guides| guides.symmetry.kind = dp_core::SymmetryKind::Mirror);
+        session.pointer(&sample(Phase::Down, 4.0, 40.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Move, 20.0, 44.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Up, 20.0, 44.0), PAINT, &mut ui);
+        let pixels = flat(&mut session);
+        assert_eq!(pixel(&pixels, 12, 42), BLUE);
+        assert_eq!(pixel(&pixels, 51, 42), BLUE);
     }
 }

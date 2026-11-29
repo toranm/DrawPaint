@@ -124,7 +124,13 @@ impl CanvasRenderer {
 
     /// Adds dabs to the stroke in progress.
     pub fn queue_dabs(&mut self, dabs: &[Dab]) {
-        self.stroke.queue(dabs);
+        self.stroke.queue(0, dabs);
+    }
+
+    /// Adds dabs to one of several lines the stroke draws at once, as
+    /// symmetry does. Each track follows its own path.
+    pub fn queue_dabs_on_track(&mut self, track: usize, dabs: &[Dab]) {
+        self.stroke.queue(track, dabs);
     }
 
     /// Applies the stroke in progress to `layer` permanently and returns the

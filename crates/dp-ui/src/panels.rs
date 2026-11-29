@@ -1,4 +1,4 @@
-use dp_core::{BlendMode, LayerProps};
+use dp_core::{BlendMode, Guides, LayerProps, RulerKind, ShapeKind, SymmetryKind};
 use dp_input::DeviceKind;
 use egui::{Button, Slider};
 
@@ -117,6 +117,7 @@ fn tool_name(tool: Tool) -> (&'static str, &'static str) {
         Tool::Brush => ("Pincel", "B"),
         Tool::Fill => ("Cubo", "G"),
         Tool::Gradient => ("Degradado", "D"),
+        Tool::Shape => ("Forma", "U"),
         Tool::SelectRect => ("Rectángulo", "M"),
         Tool::SelectLasso => ("Lazo", "L"),
         Tool::SelectWand => ("Varita", "W"),
@@ -194,6 +195,34 @@ pub(crate) fn tool_panel(
                     ui.radio_value(&mut state.radial_gradient, false, "Lineal");
                     ui.radio_value(&mut state.radial_gradient, true, "Radial");
                 }
+                Tool::Shape => {
+                    ui.heading("Forma");
+                    ui.horizontal(|ui| {
+                        for kind in ShapeKind::ALL {
+                            let name = match kind {
+                                ShapeKind::Line => "Línea",
+                                ShapeKind::Rectangle => "Rectángulo",
+                                ShapeKind::Ellipse => "Elipse",
+                            };
+                            ui.selectable_value(&mut state.shape, kind, name);
+                        }
+                    });
+                    ui.add_enabled(
+                        state.shape.is_closed(),
+                        egui::Checkbox::new(&mut state.shape_filled, "Rellenar"),
+                    )
+                    .on_hover_text("Desactivado, el contorno se traza con el pincel actual.");
+                    ui.weak("Mayús: cuadrado, círculo o línea a 45°.");
+                    if !(state.shape_filled && state.shape.is_closed()) {
+                        ui.add(
+                            Slider::new(&mut state.brush.size, 1.0..=MAX_BRUSH_SIZE)
+                                .logarithmic(true)
+                                .suffix(" px")
+                                .text("Grosor"),
+                        );
+                    }
+                    ui.add(percent_slider(&mut state.brush.opacity, "Opacidad"));
+                }
                 Tool::SelectWand => {
                     ui.heading("Varita");
                     flood_settings(ui, state);
@@ -203,6 +232,11 @@ pub(crate) fn tool_panel(
                     ui.heading("Selección");
                     selection_hint(ui);
                 }
+            }
+
+            if state.tool.uses_guides() {
+                ui.separator();
+                guide_settings(ui, state.tool, frame, actions);
             }
 
             ui.separator();
@@ -234,7 +268,7 @@ pub(crate) fn tool_panel(
                 ui.label("Botón central o Espacio + arrastrar: mover");
                 ui.label("Alt + clic: tomar color");
                 ui.label("[ y ]: tamaño del pincel");
-                ui.label("B: pincel · E: borrador · G: cubo · D: degradado");
+                ui.label("B: pincel · E: borrador · G: cubo · D: degradado · U: forma");
                 ui.label("M: rectángulo · L: lazo · W: varita");
                 ui.label("Ctrl+T: transformar");
                 ui.label("Ctrl+C / Ctrl+X / Ctrl+V: copiar, cortar, pegar");
@@ -264,6 +298,85 @@ fn brush_settings(ui: &mut egui::Ui, state: &mut UiState) {
     ui.checkbox(&mut brush.pressure_affects_size, "La presión cambia el tamaño");
     ui.checkbox(&mut brush.pressure_affects_flow, "La presión cambia el flujo");
     ui.checkbox(&mut brush.erase, "Borrar");
+}
+
+fn guide_settings(ui: &mut egui::Ui, tool: Tool, frame: &Frame<'_>, actions: &mut Vec<Action>) {
+    let mut guides = frame.guides;
+    let centered = Guides::centered(frame.document.width(), frame.document.height());
+    ui.heading("Simetría");
+    let symmetry = &mut guides.symmetry;
+    egui::ComboBox::from_id_salt("symmetry").selected_text(symmetry_name(symmetry.kind)).show_ui(ui, |ui| {
+        for kind in SymmetryKind::ALL {
+            ui.selectable_value(&mut symmetry.kind, kind, symmetry_name(kind));
+        }
+    });
+    if symmetry.kind.uses_count() {
+        ui.add(Slider::new(&mut symmetry.count, 2..=dp_core::guides::MAX_SYMMETRY_COUNT).text("Sectores"));
+    }
+    if symmetry.is_on() {
+        ui.add(angle_slider(&mut symmetry.angle, "Ángulo"));
+    }
+    // The ruler guides the hand; shapes are already exact.
+    if tool == Tool::Brush {
+        ui.heading("Regla");
+        let ruler = &mut guides.ruler;
+        egui::ComboBox::from_id_salt("ruler").selected_text(ruler_name(ruler.kind)).show_ui(ui, |ui| {
+            for kind in RulerKind::ALL {
+                ui.selectable_value(&mut ruler.kind, kind, ruler_name(kind));
+            }
+        });
+        if ruler.kind.uses_angle() {
+            ui.add(angle_slider(&mut ruler.angle, "Ángulo"));
+        }
+        if ruler.kind == RulerKind::Ellipse {
+            ui.add(percent_slider(&mut ruler.ratio, "Proporción"));
+        }
+    }
+    if guides.any_on() {
+        ui.checkbox(&mut guides.editing, "Mover guías en el lienzo")
+            .on_hover_text("Mientras está activo, el puntero arrastra los tiradores en vez de pintar.");
+        if ui.button("Centrar guías").clicked() {
+            guides.ruler.center = centered.ruler.center;
+            guides.symmetry.center = centered.symmetry.center;
+        }
+    } else {
+        guides.editing = false;
+    }
+    if guides != frame.guides {
+        actions.push(Action::SetGuides(guides));
+    }
+}
+
+fn symmetry_name(kind: SymmetryKind) -> &'static str {
+    match kind {
+        SymmetryKind::Off => "Sin simetría",
+        SymmetryKind::Mirror => "Espejo",
+        SymmetryKind::Quad => "Espejo doble",
+        SymmetryKind::Rotation => "Rotación",
+        SymmetryKind::Kaleidoscope => "Caleidoscopio",
+    }
+}
+
+fn ruler_name(kind: RulerKind) -> &'static str {
+    match kind {
+        RulerKind::Off => "Sin regla",
+        RulerKind::Parallel => "Líneas paralelas",
+        RulerKind::Radial => "Líneas radiales",
+        RulerKind::Circle => "Círculos",
+        RulerKind::Ellipse => "Elipses",
+    }
+}
+
+/// A slider that edits an angle stored in radians as whole degrees.
+fn angle_slider<'a>(radians: &'a mut f32, text: &'a str) -> impl egui::Widget + 'a {
+    move |ui: &mut egui::Ui| {
+        let mut degrees = radians.to_degrees().rem_euclid(360.0).round();
+        let response = ui.add(Slider::new(&mut degrees, 0.0..=359.0).suffix("°").text(text));
+        if response.changed() {
+            *radians = degrees.to_radians();
+        }
+        response
+    }
 }
 
 fn flood_settings(ui: &mut egui::Ui, state: &mut UiState) {
