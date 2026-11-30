@@ -924,3 +924,20 @@ fn filters_respect_the_selection_and_preview_without_committing() {
     assert_ne!(pixel(&pixels, SIZE / 2 - 2, 10), [200, 40, 40, 255]);
     assert_eq!(pixel(&pixels, SIZE / 2 - 2, 100), [200, 40, 40, 255]);
 }
+
+#[test]
+fn textures_added_while_running_reach_the_brush() {
+    let Some((_turn, document, mut renderer)) = setup() else { return };
+    let layer = document.active();
+    let dab = Dab::round(vec2(128.0, 128.0), 100.0, 1.0, 1.0);
+    // Paint on the left half of the tip only. Registered after the renderer
+    // was created, as happens when the user imports an image.
+    let side = dp_brush::TEXTURE_SIDE;
+    let half: Vec<u8> = (0..side * side).map(|index| if index % side < side / 2 { 255 } else { 0 }).collect();
+    let id = dp_brush::register_texture("Mitad", dp_brush::TextureUse::Tip, half).unwrap();
+
+    let pixels =
+        stamp(&mut renderer, layer, dab, StrokeStyle { tip: dp_brush::BrushTip::Texture(id), ..BLUE });
+    assert_eq!(pixel(&pixels, 80, 128), [0, 0, 255, 255]);
+    assert_eq!(pixel(&pixels, 180, 128), [0, 0, 0, 0]);
+}

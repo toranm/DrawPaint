@@ -515,6 +515,25 @@ impl State {
         self.session.report_outcome(stored);
     }
 
+    /// Asks for an image and makes it the tip or the paper of the brush.
+    fn import_texture(&mut self, used_as: dp_brush::TextureUse) {
+        let dialog = rfd::FileDialog::new().add_filter("Imágenes", &["png", "jpg", "jpeg", "gif"]);
+        let Some(path) = dialog.pick_file() else { return };
+        let imported = crate::brushes::import_texture(&path, used_as);
+        let Some(id) = self.session.report_outcome(imported) else { return };
+        match used_as {
+            dp_brush::TextureUse::Tip => self.ui.brush.tip = dp_brush::BrushTip::Texture(id),
+            dp_brush::TextureUse::Paper => {
+                self.ui.brush.paper = id;
+                if self.ui.brush.grain == 0.0 {
+                    self.ui.brush.grain = 0.6;
+                }
+            }
+        }
+        // The user's textures are kept in the same file as their brushes.
+        self.ui.library_dirty = true;
+    }
+
     fn import_brushes(&mut self) {
         let dialog = rfd::FileDialog::new().add_filter("Pinceles de DrawPaint", &[crate::brushes::EXTENSION]);
         let Some(path) = dialog.pick_file() else { return };
@@ -687,6 +706,7 @@ impl State {
             for action in output.actions {
                 match action {
                     dp_ui::Action::ImportBrushes => self.import_brushes(),
+                    dp_ui::Action::ImportTexture(used_as) => self.import_texture(used_as),
                     dp_ui::Action::OpenReference => self.open_reference(),
                     dp_ui::Action::ImportPalette => self.import_palette(),
                     dp_ui::Action::ExportPalette => self.export_palette(),

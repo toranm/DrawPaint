@@ -14,7 +14,10 @@ mod textures;
 
 pub use library::{BrushLibrary, LibraryError};
 pub use presets::{presets, BrushPreset};
-pub use textures::{builtin_textures, BrushTexture, TextureUse, TEXTURE_SIDE};
+pub use textures::{
+    builtin_textures, custom_textures, register_texture, texture_exists, texture_list, textures_generation,
+    BrushTexture, TextureError, TextureUse, MAX_CUSTOM_TEXTURES, TEXTURE_SIDE,
+};
 
 /// One stamp of the brush tip, in canvas pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]

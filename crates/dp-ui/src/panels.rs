@@ -509,20 +509,21 @@ fn kind_name(kind: BrushKind) -> &'static str {
 }
 
 /// Name of a brush texture, for the tip and paper lists.
-fn texture_name(id: u64) -> &'static str {
-    dp_brush::builtin_textures().iter().find(|texture| texture.id == id).map_or("—", |t| t.name.as_str())
+fn texture_name(textures: &[(u64, String, TextureUse)], id: u64) -> &str {
+    textures.iter().find(|(known, _, _)| *known == id).map_or("—", |(_, name, _)| name.as_str())
 }
 
-fn tip_name(tip: BrushTip) -> &'static str {
+fn tip_name(textures: &[(u64, String, TextureUse)], tip: BrushTip) -> &str {
     match tip {
         BrushTip::Round => "Redonda",
         BrushTip::Square => "Cuadrada",
-        BrushTip::Texture(id) => texture_name(id),
+        BrushTip::Texture(id) => texture_name(textures, id),
     }
 }
 
 fn brush_editor(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<Action>) {
-    let textures = dp_brush::builtin_textures();
+    let textures = dp_brush::texture_list();
+    let textures = textures.as_slice();
     let brush = &mut state.brush;
     egui::ComboBox::from_label("Efecto").selected_text(kind_name(brush.kind)).show_ui(ui, |ui| {
         for kind in [BrushKind::Paint, BrushKind::Blur, BrushKind::Smudge] {
@@ -533,13 +534,21 @@ fn brush_editor(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<Action
     ui.strong("Punta");
     // Smudging moves paint under a round tip whatever the shape chosen.
     ui.add_enabled_ui(brush.kind != BrushKind::Smudge, |ui| {
-        egui::ComboBox::from_label("Forma").selected_text(tip_name(brush.tip)).show_ui(ui, |ui| {
-            let tips =
-                textures.iter().filter(|t| t.used_as == TextureUse::Tip).map(|t| BrushTip::Texture(t.id));
+        egui::ComboBox::from_label("Forma").selected_text(tip_name(textures, brush.tip)).show_ui(ui, |ui| {
+            let tips = textures.iter().filter(|t| t.2 == TextureUse::Tip).map(|t| BrushTip::Texture(t.0));
             for tip in [BrushTip::Round, BrushTip::Square].into_iter().chain(tips) {
-                ui.selectable_value(&mut brush.tip, tip, tip_name(tip));
+                ui.selectable_value(&mut brush.tip, tip, tip_name(textures, tip));
             }
         });
+        if ui
+            .button("Importar punta…")
+            .on_hover_text(
+                "Usa una imagen como punta. Con fondo transparente pinta lo opaco; si no, pinta lo oscuro.",
+            )
+            .clicked()
+        {
+            actions.push(Action::ImportTexture(TextureUse::Tip));
+        }
         ui.add(
             Slider::new(&mut brush.roundness, BrushParams::ROUNDNESS_RANGE)
                 .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
@@ -578,9 +587,9 @@ fn brush_editor(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<Action
 
     ui.strong("Papel");
     ui.add_enabled_ui(brush.kind != BrushKind::Smudge, |ui| {
-        let paper_name = |id: u64| if id == 0 { "Liso" } else { texture_name(id) };
+        let paper_name = |id: u64| if id == 0 { "Liso" } else { texture_name(textures, id) };
         egui::ComboBox::from_label("Textura").selected_text(paper_name(brush.paper)).show_ui(ui, |ui| {
-            let papers = textures.iter().filter(|t| t.used_as == TextureUse::Paper).map(|t| t.id);
+            let papers = textures.iter().filter(|t| t.2 == TextureUse::Paper).map(|t| t.0);
             for paper in std::iter::once(0).chain(papers) {
                 if ui.selectable_value(&mut brush.paper, paper, paper_name(paper)).clicked()
                     && paper != 0
@@ -591,6 +600,15 @@ fn brush_editor(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<Action
                 }
             }
         });
+        if ui
+            .button("Importar papel…")
+            .on_hover_text(
+                "Usa una imagen como papel. Se repite por el lienzo; la pintura agarra en lo claro.",
+            )
+            .clicked()
+        {
+            actions.push(Action::ImportTexture(TextureUse::Paper));
+        }
         ui.add_enabled(brush.paper != 0, percent_slider(&mut brush.grain, "Grano"));
         ui.add_enabled(
             brush.paper != 0,

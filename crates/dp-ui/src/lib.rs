@@ -316,6 +316,8 @@ pub enum Action {
     ImportPalette,
     /// Writes the palette to a file.
     ExportPalette,
+    /// Makes a brush tip or a paper out of an image file.
+    ImportTexture(dp_brush::TextureUse),
     /// Adds the brushes of a brush file to the library.
     ImportBrushes,
     /// Writes the brush at this position of the library to a brush file.

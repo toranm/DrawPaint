@@ -34,6 +34,107 @@ pub struct BrushTexture {
     pub pixels: Vec<u8>,
 }
 
+/// Most textures the user can add.
+pub const MAX_CUSTOM_TEXTURES: usize = 64;
+const MAX_NAME_CHARS: usize = 32;
+
+/// The textures the user added, shared by the whole program: brushes refer
+/// to them by id from the panels, the brush files and the renderer alike.
+struct Custom {
+    textures: Vec<BrushTexture>,
+    /// Goes up whenever a texture is added, so the renderer knows to
+    /// upload them again.
+    generation: u64,
+}
+
+static CUSTOM: std::sync::RwLock<Custom> =
+    std::sync::RwLock::new(Custom { textures: Vec::new(), generation: 0 });
+
+fn custom() -> std::sync::RwLockReadGuard<'static, Custom> {
+    CUSTOM.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextureError {
+    /// The pixels are not a `TEXTURE_SIDE` square.
+    WrongSize,
+    /// Nothing in the image would paint.
+    Blank,
+    /// There is no room for more textures.
+    Full,
+}
+
+impl std::fmt::Display for TextureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongSize => write!(f, "a brush texture must be {TEXTURE_SIDE} pixels square"),
+            Self::Blank => write!(f, "the image is blank"),
+            Self::Full => write!(f, "there is no room for more than {MAX_CUSTOM_TEXTURES} textures"),
+        }
+    }
+}
+
+impl std::error::Error for TextureError {}
+
+/// The id of a texture of the user's: a hash of what it looks like, so the
+/// same image always gets the same id, on any computer.
+fn custom_id(used_as: TextureUse, pixels: &[u8]) -> u64 {
+    // FNV-1a.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let tag = [u8::from(used_as == TextureUse::Tip)];
+    for byte in tag.iter().chain(pixels) {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    // The top bit keeps clear of the built-in ids.
+    hash | 1 << 63
+}
+
+/// Adds a texture of the user's and returns its id. Adding the same image
+/// again returns the id it already has.
+pub fn register_texture(name: &str, used_as: TextureUse, pixels: Vec<u8>) -> Result<u64, TextureError> {
+    if pixels.len() != TEXTURE_SIDE * TEXTURE_SIDE {
+        return Err(TextureError::WrongSize);
+    }
+    if pixels.iter().all(|pixel| *pixel < 8) {
+        return Err(TextureError::Blank);
+    }
+    let id = custom_id(used_as, &pixels);
+    let mut custom = CUSTOM.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if custom.textures.iter().any(|texture| texture.id == id) {
+        return Ok(id);
+    }
+    if custom.textures.len() >= MAX_CUSTOM_TEXTURES {
+        return Err(TextureError::Full);
+    }
+    let name: String = name.trim().chars().filter(|c| !c.is_control()).take(MAX_NAME_CHARS).collect();
+    let name = if name.is_empty() { "Textura".to_owned() } else { name };
+    custom.textures.push(BrushTexture { id, name, used_as, pixels });
+    custom.generation += 1;
+    Ok(id)
+}
+
+/// The textures the user added, in the order they were added.
+pub fn custom_textures() -> Vec<BrushTexture> {
+    custom().textures.clone()
+}
+
+/// Changes whenever [`custom_textures`] would return something different.
+pub fn textures_generation() -> u64 {
+    custom().generation
+}
+
+/// Id, name and use of every texture, built-in ones first.
+pub fn texture_list() -> Vec<(u64, String, TextureUse)> {
+    let describe = |texture: &BrushTexture| (texture.id, texture.name.clone(), texture.used_as);
+    builtin_textures().iter().map(describe).chain(custom().textures.iter().map(describe)).collect()
+}
+
+/// Whether there is a texture with this id for this use.
+pub fn texture_exists(id: u64, used_as: TextureUse) -> bool {
+    let matches = |texture: &BrushTexture| texture.id == id && texture.used_as == used_as;
+    builtin_textures().iter().any(matches) || custom().textures.iter().any(matches)
+}
+
 fn hash(x: u32, y: u32, seed: u32) -> f32 {
     let mut h = x.wrapping_mul(0x85eb_ca6b) ^ y.wrapping_mul(0xc2b2_ae35) ^ seed.wrapping_mul(0x27d4_eb2f);
     h ^= h >> 15;
@@ -188,6 +289,30 @@ mod tests {
             let wrap = (0..side).map(|y| step(y * side + side - 1, y * side)).max().unwrap();
             assert!(wrap <= inside + 40, "{}: {wrap} vs {inside}", texture.name);
         }
+    }
+
+    #[test]
+    fn custom_textures_are_registered_once_and_validated() {
+        let side = TEXTURE_SIDE;
+        let image: Vec<u8> = (0..side * side).map(|index| (index % 251) as u8).collect();
+        let id = register_texture("  Mi punta\n", TextureUse::Tip, image.clone()).unwrap();
+        assert!(
+            id >> 63 == 1 && texture_exists(id, TextureUse::Tip) && !texture_exists(id, TextureUse::Paper)
+        );
+        let generation = textures_generation();
+        assert_eq!(register_texture("otra vez", TextureUse::Tip, image.clone()), Ok(id));
+        assert_eq!(textures_generation(), generation);
+        // The same image as paper is a different texture.
+        let paper = register_texture("", TextureUse::Paper, image).unwrap();
+        assert_ne!(paper, id);
+        assert!(textures_generation() > generation);
+        let list = texture_list();
+        assert!(list.contains(&(id, "Mi punta".to_owned(), TextureUse::Tip)));
+        assert!(list.contains(&(paper, "Textura".to_owned(), TextureUse::Paper)));
+        assert!(custom_textures().iter().any(|texture| texture.id == id));
+
+        assert_eq!(register_texture("x", TextureUse::Tip, vec![255; 10]), Err(TextureError::WrongSize));
+        assert_eq!(register_texture("x", TextureUse::Tip, vec![0; side * side]), Err(TextureError::Blank));
     }
 
     #[test]

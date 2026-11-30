@@ -125,6 +125,8 @@ pub(crate) struct StrokeLayer {
     brush: wgpu::Buffer,
     /// Layer of the texture array holding each brush texture, by its id.
     texture_layers: Vec<(u64, i32)>,
+    /// The state of the user's textures the array was built from.
+    textures_generation: u64,
     smudge_pipeline: wgpu::RenderPipeline,
     smudge_canvas: wgpu::Buffer,
     sampler: wgpu::Sampler,
@@ -207,9 +209,7 @@ impl StrokeLayer {
             Some(wgpu::BlendState { color: accumulate, alpha: accumulate }),
         );
         let brush = uniform_buffer(device, "brush", size_of::<BrushUniform>() as u64);
-        let textures = dp_brush::builtin_textures();
-        let dab_bind_group = Self::dab_bind_group(device, queue, &paint, &brush, textures);
-        let texture_layers = textures.iter().zip(0..).map(|(texture, layer)| (texture.id, layer)).collect();
+        let (dab_bind_group, texture_layers) = Self::upload_textures(device, queue, &paint, &brush);
 
         Self {
             size,
@@ -221,6 +221,7 @@ impl StrokeLayer {
             dab_bind_group,
             brush,
             texture_layers,
+            textures_generation: dp_brush::textures_generation(),
             smudge_pipeline: dab_pipeline("smudge", include_str!("shaders/smudge.wgsl"), CANVAS_FORMAT, None),
             smudge_canvas: uniform_buffer(device, "smudge canvas", size_of::<CanvasUniform>() as u64),
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
@@ -242,6 +243,20 @@ impl StrokeLayer {
             last_center: Vec::new(),
             fresh: true,
         }
+    }
+
+    /// Uploads every brush texture, built-in and the user's, and returns
+    /// the bind group for the dab shader with the layer each one is in.
+    fn upload_textures(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipeline: &wgpu::RenderPipeline,
+        brush: &wgpu::Buffer,
+    ) -> (wgpu::BindGroup, Vec<(u64, i32)>) {
+        let mut textures = dp_brush::builtin_textures().to_vec();
+        textures.extend(dp_brush::custom_textures());
+        let bind_group = Self::dab_bind_group(device, queue, pipeline, brush, &textures);
+        (bind_group, textures.iter().zip(0..).map(|(texture, layer)| (texture.id, layer)).collect())
     }
 
     /// Uploads the brush textures, with their smaller versions for small
@@ -407,6 +422,13 @@ impl StrokeLayer {
         fresh: bool,
     ) {
         let load = if fresh { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
+        let generation = dp_brush::textures_generation();
+        if generation != self.textures_generation {
+            // The user added a texture since the array was built.
+            (self.dab_bind_group, self.texture_layers) =
+                Self::upload_textures(device, queue, &self.dab_pipeline, &self.brush);
+            self.textures_generation = generation;
+        }
         // A texture this program does not have falls back to a round tip
         // on plain paper.
         let brush = BrushUniform {

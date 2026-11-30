@@ -1820,6 +1820,7 @@ impl Session {
             // these before they get here.
             Action::ImportBrushes
             | Action::ExportBrush(_)
+            | Action::ImportTexture(_)
             | Action::OpenReference
             | Action::ImportPalette
             | Action::ExportPalette => false,

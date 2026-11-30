@@ -320,9 +320,9 @@ Los tests de render exigen un adaptador gráfico en CI (`DP_REQUIRE_GPU=1`): WAR
 
 **Fase 3 (v0.3) — implementada, pendiente de prueba con tableta.**
 
-- Reglas: líneas paralelas, líneas radiales, círculos y elipses. Simetría: espejo, espejo doble, rotación y caleidoscopio (hasta 24 sectores). Tiradores sobre el lienzo para moverlas y girarlas.
+- Reglas: líneas paralelas, puntos de fuga, círculos y elipses; hasta cuatro a la vez, y cada trazo sigue la que mejor encaja con su dirección inicial. Ajustes de perspectiva con 1, 2 y 3 puntos de fuga. Simetría: espejo, espejo doble, rotación y caleidoscopio (hasta 24 sectores). Tiradores sobre el lienzo para moverlas y girarlas.
 - Herramienta de forma: línea, rectángulo y elipse; contorno con el pincel actual o relleno; Mayús para formas regulares. La simetría también se aplica a las formas.
-- Editor de pinceles: punta redonda, cuadrada o con textura (cerdas, carboncillo, esponja, salpicadura), redondez, ángulo, giro con el trazo, espaciado, variación al azar (giro, tamaño, dispersión) y textura de papel (grano fino, lienzo, rugoso) con intensidad y escala. Cuatro pinceles nuevos que lo aprovechan.
+- Editor de pinceles: punta redonda, cuadrada o con textura (cerdas, carboncillo, esponja, salpicadura), redondez, ángulo, giro con el trazo, espaciado, variación al azar (giro, tamaño, dispersión) y textura de papel (grano fino, lienzo, rugoso) con intensidad y escala. Cualquier imagen se puede importar como punta o como papel; viaja dentro del `.dpbrush` de los pinceles que la usan. Cuatro pinceles nuevos que lo aprovechan.
 - Biblioteca de pinceles: guardar con nombre, eliminar, importar y exportar (`.dpbrush`, JSON). Se conserva en la carpeta de datos del usuario.
 - Filtros en GPU con vista previa en vivo: brillo y contraste, tono/saturación/luminosidad, desenfoque gaussiano, enfocar, mosaico, posterizar, escala de grises, invertir. Respetan la selección.
 - Ventana de referencia con zoom y toma de color. Paleta de colores (formato `.gpl` de GIMP) y colores recientes.
@@ -332,10 +332,10 @@ Siguiente: fase 4 (PSD y ORA, texto, perspectiva y malla, máscaras de capa, i18
 
 Limitaciones conocidas de lo ya hecho:
 
-- **Reglas**: una sola regla activa y sin regla de perspectiva. Con una regla activa el estabilizador no actúa (la regla ya fija el trazo). La regla de líneas paralelas toma su dirección del ángulo ajustado, no del primer movimiento del trazo. Las guías no se guardan en el archivo y vuelven al centro al abrir otro documento.
+- **Reglas**: con varias reglas activas el trazo no empieza a dibujarse hasta que se ha movido unos 8 px de pantalla, que es cuando se sabe cuál sigue. La perspectiva no dibuja la línea del horizonte ni una rejilla. Con una regla activa el estabilizador no actúa (la regla ya fija el trazo). La regla de líneas paralelas toma su dirección del ángulo ajustado, no del primer movimiento del trazo. Las guías no se guardan en el archivo y vuelven al centro al abrir otro documento.
 - **Simetría**: las copias reflejadas giran la punta pero no la voltean (se nota solo con puntas de textura asimétricas).
 - **Formas**: sin polígonos, sin curvas Bézier y sin edición posterior: una vez soltada, la forma son píxeles. El relleno no tiene contorno a la vez.
-- **Puntas y papel**: las texturas son las siete que genera el programa; todavía no se pueden importar imágenes como punta o como papel. El difumino usa siempre punta redonda.
+- **Puntas y papel**: las texturas importadas se reducen a 256 px en gris, hay un máximo de 64 y todavía no se pueden renombrar ni borrar desde la app. El papel importado se repite tal cual: si la imagen no es continua en sus bordes, se verá la junta. El difumino usa siempre punta redonda.
 - **Editor de pinceles**: sin vista previa del trazo en el panel, y sin curvas de presión dibujables (solo el exponente).
 - **Filtros**: actúan sobre la capa activa, no sobre carpetas ni sobre todo el dibujo. El desenfoque llega a 64 px y en lienzos grandes con gráficos integrados la vista previa puede ir con retraso. Sin curvas, niveles ni balance de color todavía.
 - **Ventana de referencia**: una sola imagen, no se recuerda entre sesiones y no se puede rotar ni voltear.

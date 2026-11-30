@@ -3,7 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{builtin_textures, presets, BrushParams, BrushPreset, BrushTip, TextureUse};
+use crate::{
+    custom_textures, presets, register_texture, texture_exists, BrushParams, BrushPreset, BrushTexture,
+    BrushTip, TextureUse, MAX_CUSTOM_TEXTURES,
+};
 
 const FORMAT: &str = "drawpaint-brushes";
 const VERSION: u32 = 1;
@@ -16,6 +19,42 @@ struct BrushFile {
     format: String,
     version: u32,
     brushes: Vec<BrushPreset>,
+    /// The user's textures the brushes need, so the file works on another
+    /// computer.
+    #[serde(default)]
+    textures: Vec<TextureRecord>,
+}
+
+/// A texture as a brush file holds it.
+#[derive(Debug, Serialize, Deserialize)]
+struct TextureRecord {
+    /// The id the brushes of the file refer to it by.
+    id: u64,
+    name: String,
+    tip: bool,
+    /// The pixels, two hexadecimal digits each.
+    pixels: String,
+}
+
+impl TextureRecord {
+    fn of(texture: &BrushTexture) -> Self {
+        let pixels = texture.pixels.iter().map(|pixel| format!("{pixel:02x}")).collect();
+        Self { id: texture.id, name: texture.name.clone(), tip: texture.used_as == TextureUse::Tip, pixels }
+    }
+
+    /// Registers the texture and returns the id it has in this program.
+    fn register(&self) -> Option<u64> {
+        let digits = self.pixels.as_bytes();
+        if !digits.is_ascii() || !digits.len().is_multiple_of(2) {
+            return None;
+        }
+        let pixels: Option<Vec<u8>> = digits
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+            .collect();
+        let used_as = if self.tip { TextureUse::Tip } else { TextureUse::Paper };
+        register_texture(&self.name, used_as, pixels?).ok()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,12 +99,10 @@ fn cleaned(preset: BrushPreset) -> BrushPreset {
     let name: String = preset.name.trim().chars().filter(|c| !c.is_control()).take(MAX_NAME_CHARS).collect();
     let name = if name.is_empty() { "Pincel".to_owned() } else { name };
     let mut params = preset.params.sanitized();
-    let textures = builtin_textures();
-    let known = |id: u64, used_as: TextureUse| textures.iter().any(|t| t.id == id && t.used_as == used_as);
-    if matches!(params.tip, BrushTip::Texture(id) if !known(id, TextureUse::Tip)) {
+    if matches!(params.tip, BrushTip::Texture(id) if !texture_exists(id, TextureUse::Tip)) {
         params.tip = BrushTip::Round;
     }
-    if params.paper != 0 && !known(params.paper, TextureUse::Paper) {
+    if params.paper != 0 && !texture_exists(params.paper, TextureUse::Paper) {
         params.paper = 0;
     }
     BrushPreset { name, params }
@@ -111,19 +148,31 @@ impl BrushLibrary {
         removable
     }
 
-    fn to_json(brushes: &[BrushPreset]) -> String {
-        let file = BrushFile { format: FORMAT.to_owned(), version: VERSION, brushes: brushes.to_vec() };
-        serde_json::to_string_pretty(&file).expect("brushes serialize to JSON")
+    fn to_json(brushes: &[BrushPreset], textures: &[BrushTexture]) -> String {
+        let file = BrushFile {
+            format: FORMAT.to_owned(),
+            version: VERSION,
+            brushes: brushes.to_vec(),
+            textures: textures.iter().map(TextureRecord::of).collect(),
+        };
+        serde_json::to_string(&file).expect("brushes serialize to JSON")
     }
 
-    /// All the user's brushes, as the contents of a brush file.
+    /// All the user's brushes and textures, as the contents of a brush
+    /// file.
     pub fn user_json(&self) -> String {
-        Self::to_json(self.user_presets())
+        Self::to_json(self.user_presets(), &custom_textures())
     }
 
-    /// One brush as the contents of a brush file.
+    /// One brush, with the user's textures it needs, as the contents of a
+    /// brush file.
     pub fn preset_json(&self, index: usize) -> Option<String> {
-        self.presets.get(index).map(|preset| Self::to_json(std::slice::from_ref(preset)))
+        let preset = self.presets.get(index)?;
+        let mut textures = custom_textures();
+        textures.retain(|texture| {
+            preset.params.tip == BrushTip::Texture(texture.id) || preset.params.paper == texture.id
+        });
+        Some(Self::to_json(std::slice::from_ref(preset), &textures))
     }
 
     /// Adds the brushes of a brush file. Returns the position of the last
@@ -136,9 +185,23 @@ impl BrushLibrary {
         if file.version > VERSION {
             return Err(LibraryError::TooNew(file.version));
         }
+        // A texture's id here comes from what it looks like, whatever the
+        // file calls it, so brushes are pointed at the id it was given.
+        let renamed: Vec<(u64, u64)> = file
+            .textures
+            .iter()
+            .take(MAX_CUSTOM_TEXTURES)
+            .filter_map(|record| Some((record.id, record.register()?)))
+            .collect();
+        let rename = |id: u64| renamed.iter().find(|(from, _)| *from == id).map_or(id, |(_, to)| *to);
         let mut last = None;
         for preset in file.brushes.into_iter().take(MAX_BRUSHES) {
-            last = Some(self.add(&preset.name, preset.params)?);
+            let mut params = preset.params;
+            if let BrushTip::Texture(id) = params.tip {
+                params.tip = BrushTip::Texture(rename(id));
+            }
+            params.paper = rename(params.paper);
+            last = Some(self.add(&preset.name, params)?);
         }
         Ok(last)
     }
@@ -192,6 +255,35 @@ mod tests {
         let mut all = BrushLibrary::default();
         all.import_json(&library.user_json()).unwrap();
         assert_eq!(all, library);
+    }
+
+    #[test]
+    fn brush_files_carry_the_textures_their_brushes_need() {
+        let side = crate::TEXTURE_SIDE;
+        let image: Vec<u8> = (0..side * side).map(|index| (index % 199) as u8).collect();
+        let tip = register_texture("Hoja", TextureUse::Tip, image.clone()).unwrap();
+        let mut library = BrushLibrary::default();
+        let params = BrushParams { tip: BrushTip::Texture(tip), ..Default::default() };
+        let index = library.add("Hojas", params).unwrap();
+        let plain = library.add("Liso", BrushParams::default()).unwrap();
+
+        let with_texture = library.preset_json(index).unwrap();
+        assert!(with_texture.len() > side * side * 2);
+        // A brush that needs no texture of the user's carries none.
+        assert!(library.preset_json(plain).unwrap().len() < 2000);
+
+        // Another computer may know the texture under another id: the file
+        // is read by what the texture looks like.
+        let moved = with_texture.replace(&tip.to_string(), "12345");
+        let mut other = BrushLibrary::default();
+        let imported = other.import_json(&moved).unwrap().unwrap();
+        assert_eq!(other.presets()[imported].params.tip, BrushTip::Texture(tip));
+
+        // Damaged pixels: the brush still arrives, with a round tip.
+        let broken = moved.replace("\"pixels\":\"", "\"pixels\":\"zz");
+        let mut third = BrushLibrary::default();
+        let imported = third.import_json(&broken).unwrap().unwrap();
+        assert_eq!(third.presets()[imported].params.tip, BrushTip::Round);
     }
 
     #[test]
