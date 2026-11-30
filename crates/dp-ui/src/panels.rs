@@ -203,6 +203,100 @@ pub(crate) fn filter_name(filter: Filter) -> &'static str {
         Filter::Blur { .. } => "Desenfoque gaussiano",
         Filter::Sharpen { .. } => "Enfocar",
         Filter::Mosaic { .. } => "Mosaico",
+        Filter::GradientMap(_) => "Mapa de degradado",
+    }
+}
+
+/// Paints `gradient` from left to right across `rect`.
+fn paint_gradient(painter: &egui::Painter, rect: egui::Rect, gradient: &dp_core::Gradient) {
+    const STEPS: usize = 64;
+    let mut mesh = egui::Mesh::default();
+    for step in 0..=STEPS {
+        let along = step as f32 / STEPS as f32;
+        let [r, g, b] = gradient.color_at(along);
+        let color = egui::Color32::from_rgb(r, g, b);
+        let x = rect.left() + along * rect.width();
+        mesh.colored_vertex(egui::pos2(x, rect.top()), color);
+        mesh.colored_vertex(egui::pos2(x, rect.bottom()), color);
+        if step > 0 {
+            let base = (step as u32 - 1) * 2;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 3, base + 2);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    painter.rect_stroke(rect, 0.0, (1.0, egui::Color32::from_gray(90)), egui::StrokeKind::Outside);
+}
+
+/// The settings of a gradient map: the gradient, ready-made ones to pick,
+/// and its colours one by one.
+fn gradient_editor(ui: &mut egui::Ui, gradient: &mut dp_core::Gradient) {
+    const WIDTH: f32 = 300.0;
+    ui.set_width(WIDTH);
+    let (bar, _) = ui.allocate_exact_size(egui::vec2(WIDTH, 26.0), egui::Sense::hover());
+    paint_gradient(ui.painter(), bar, gradient);
+    // A tick under the bar for each colour.
+    for stop in gradient.stops() {
+        let x = bar.left() + stop.position * bar.width();
+        let tip = egui::pos2(x, bar.bottom() + 1.0);
+        let points = vec![tip, tip + egui::vec2(-4.0, 6.0), tip + egui::vec2(4.0, 6.0)];
+        ui.painter().add(egui::Shape::convex_polygon(points, egui::Color32::WHITE, egui::Stroke::NONE));
+    }
+    ui.add_space(8.0);
+    ui.weak("Los tonos oscuros toman el color de la izquierda; los claros, el de la derecha.");
+
+    ui.strong("Degradados");
+    egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+        for (name, preset) in dp_core::Gradient::PRESETS {
+            let (row, response) =
+                ui.allocate_exact_size(egui::vec2(WIDTH - 16.0, 20.0), egui::Sense::click());
+            paint_gradient(ui.painter(), row, &preset);
+            let font = egui::FontId::proportional(12.0);
+            let at = row.right_center() - egui::vec2(6.0, 0.0);
+            // Legible over any colour.
+            let shadow = at + egui::vec2(1.0, 1.0);
+            ui.painter().text(shadow, egui::Align2::RIGHT_CENTER, name, font.clone(), egui::Color32::BLACK);
+            ui.painter().text(at, egui::Align2::RIGHT_CENTER, name, font, egui::Color32::WHITE);
+            if *gradient == preset {
+                let stroke = (2.0, ui.visuals().selection.bg_fill);
+                ui.painter().rect_stroke(row, 0.0, stroke, egui::StrokeKind::Outside);
+            }
+            if response.clicked() {
+                *gradient = preset;
+            }
+            ui.add_space(3.0);
+        }
+    });
+
+    ui.strong("Colores");
+    let mut removed = None;
+    let removable = gradient.stops().len() > 2;
+    for index in 0..gradient.stops().len() {
+        let mut stop = gradient.stops()[index];
+        ui.horizontal(|ui| {
+            ui.color_edit_button_srgb(&mut stop.color);
+            let slider = Slider::new(&mut stop.position, 0.0..=1.0);
+            ui.add(slider.custom_formatter(|v, _| format!("{:.0} %", v * 100.0)).text("Posición"));
+            if icons::enabled_button(ui, removable, icons::TRASH, "Quitar este color").clicked() {
+                removed = Some(index);
+            }
+        });
+        if stop != gradient.stops()[index] {
+            // A colour stays between its neighbours, so the row being
+            // dragged does not change places under the pointer.
+            let stops = gradient.stops();
+            let low = index.checked_sub(1).map_or(0.0, |before| stops[before].position);
+            let high = stops.get(index + 1).map_or(1.0, |after| after.position);
+            stop.position = stop.position.clamp(low, high);
+            gradient.set_stop(index, stop);
+        }
+    }
+    if let Some(index) = removed {
+        gradient.remove_stop(index);
+    }
+    let room = gradient.stops().len() < dp_core::gradient::MAX_GRADIENT_STOPS;
+    if ui.add_enabled(room, Button::new("Añadir color")).clicked() {
+        gradient.add_stop();
     }
 }
 
@@ -243,6 +337,7 @@ pub(crate) fn filter_window(ctx: &egui::Context, frame: &Frame<'_>, actions: &mu
                 Filter::Mosaic { size } => {
                     ui.add(Slider::new(size, Filter::MOSAIC_SIZE).suffix(" px").text("Tamaño"));
                 }
+                Filter::GradientMap(gradient) => gradient_editor(ui, gradient),
                 Filter::Invert | Filter::Grayscale => {}
             }
             if frame.document.selection().is_some() {

@@ -941,3 +941,41 @@ fn textures_added_while_running_reach_the_brush() {
     assert_eq!(pixel(&pixels, 80, 128), [0, 0, 255, 255]);
     assert_eq!(pixel(&pixels, 180, 128), [0, 0, 0, 0]);
 }
+
+#[test]
+fn gradient_map_recolours_by_brightness() {
+    use dp_core::{Filter, Gradient, GradientStop};
+    let Some((_turn, document, mut renderer)) = setup() else { return };
+    let layer = document.active();
+    // Black, mid grey and white columns, and a half-transparent white one.
+    let mut pixels = Vec::new();
+    for _ in 0..SIZE {
+        for x in 0..SIZE {
+            pixels.extend_from_slice(match x * 4 / SIZE {
+                0 => &[0, 0, 0, 255],
+                1 => &[128, 128, 128, 255],
+                2 => &[255, 255, 255, 255],
+                _ => &[128, 128, 128, 128],
+            });
+        }
+    }
+    renderer.pixels().write_rect(layer, full(), &pixels);
+    let stop = |position, color| GradientStop { position, color };
+    let gradient =
+        Gradient::new(&[stop(0.0, [0, 0, 100]), stop(0.5, [200, 0, 0]), stop(1.0, [255, 255, 0])]).unwrap();
+    renderer.commit_filter(layer, Filter::GradientMap(gradient));
+    let mapped = renderer.pixels().read_rect(layer, full());
+    save("filter_gradient_map.png", &mapped);
+    assert!(close(pixel(&mapped, 10, 10), [0, 0, 100, 255]));
+    assert!(close(pixel(&mapped, 96, 10), [200, 0, 0, 255]), "{:?}", pixel(&mapped, 96, 10));
+    assert!(close(pixel(&mapped, 160, 10), [255, 255, 0, 255]));
+    // Transparency is kept: yellow at half strength.
+    assert!(close(pixel(&mapped, 230, 10), [128, 128, 0, 128]), "{:?}", pixel(&mapped, 230, 10));
+
+    // Black to white is a greyscale version, and another gradient right
+    // after it takes effect.
+    two_tone(&mut renderer, layer);
+    renderer.commit_filter(layer, Filter::GradientMap(Gradient::GRAYSCALE));
+    let gray = pixel(&renderer.pixels().read_rect(layer, full()), 10, 10);
+    assert!(gray[0] == gray[1] && gray[1] == gray[2] && (80..=95).contains(&gray[0]), "{gray:?}");
+}

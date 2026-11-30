@@ -324,7 +324,7 @@ Los tests de render exigen un adaptador gráfico en CI (`DP_REQUIRE_GPU=1`): WAR
 - Herramienta de forma: línea, rectángulo y elipse; contorno con el pincel actual o relleno; Mayús para formas regulares. La simetría también se aplica a las formas.
 - Editor de pinceles: punta redonda, cuadrada o con textura (cerdas, carboncillo, esponja, salpicadura), redondez, ángulo, giro con el trazo, espaciado, variación al azar (giro, tamaño, dispersión) y textura de papel (grano fino, lienzo, rugoso) con intensidad y escala. Cualquier imagen se puede importar como punta o como papel; viaja dentro del `.dpbrush` de los pinceles que la usan. Cuatro pinceles nuevos que lo aprovechan.
 - Biblioteca de pinceles: guardar con nombre, eliminar, importar y exportar (`.dpbrush`, JSON). Se conserva en la carpeta de datos del usuario.
-- Filtros en GPU con vista previa en vivo: brillo y contraste, tono/saturación/luminosidad, desenfoque gaussiano, enfocar, mosaico, posterizar, escala de grises, invertir. Respetan la selección.
+- Filtros en GPU con vista previa en vivo: brillo y contraste, tono/saturación/luminosidad, desenfoque gaussiano, enfocar, mosaico, posterizar, mapa de degradado (hasta 8 colores, con ocho degradados de serie), escala de grises, invertir. Respetan la selección.
 - Ventana de referencia con zoom y toma de color. Paleta de colores (formato `.gpl` de GIMP) y colores recientes.
 - Instalador MSI (WiX) y zip portable, generados en cada ejecución de CI y publicados en las releases.
 
@@ -341,7 +341,7 @@ Limitaciones conocidas de lo ya hecho:
 - **Formas**: sin polígonos, sin curvas Bézier y sin edición posterior: una vez soltada, la forma son píxeles. El relleno no tiene contorno a la vez.
 - **Puntas y papel**: las texturas importadas se reducen a 256 px en gris, hay un máximo de 64 y todavía no se pueden renombrar ni borrar desde la app. El papel importado se repite tal cual: si la imagen no es continua en sus bordes, se verá la junta. El difumino usa siempre punta redonda.
 - **Editor de pinceles**: sin vista previa del trazo en el panel, y sin curvas de presión dibujables (solo el exponente).
-- **Filtros**: actúan sobre la capa activa, no sobre carpetas ni sobre todo el dibujo. El desenfoque llega a 64 px y en lienzos grandes con gráficos integrados la vista previa puede ir con retraso. Sin curvas, niveles ni balance de color todavía.
+- **Filtros**: actúan sobre la capa activa, no sobre carpetas ni sobre todo el dibujo. El desenfoque llega a 64 px y en lienzos grandes con gráficos integrados la vista previa puede ir con retraso. Sin curvas, niveles ni balance de color todavía. El mapa de degradado mezcla los colores en línea recta: no tiene curva de mezcla entre colores ni modo perceptual, y los degradados propios no se guardan para otra vez.
 - **Ventana de referencia**: una sola imagen, no se recuerda entre sesiones y no se puede rotar ni voltear.
 - **Paleta**: una sola paleta; importar sustituye la actual.
 - **Instalador**: instala para todos los usuarios (pide permisos de administrador) y no está firmado; la firma con SignPath cubre de momento solo el ejecutable que lleva dentro.

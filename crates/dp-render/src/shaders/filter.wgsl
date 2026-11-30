@@ -17,6 +17,9 @@ struct Params {
 @group(0) @binding(1) var original: texture_2d<f32>;
 @group(0) @binding(2) var selection: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> params: Params;
+// The colours of a gradient map, from the one for black to the one for
+// white, 256 pixels in a row.
+@group(0) @binding(4) var gradient: texture_2d<f32>;
 
 const BRIGHTNESS_CONTRAST: u32 = 0u;
 const HUE_SATURATION: u32 = 1u;
@@ -26,6 +29,7 @@ const POSTERIZE: u32 = 4u;
 const BLUR: u32 = 5u;
 const SHARPEN: u32 = 6u;
 const MOSAIC: u32 = 7u;
+const GRADIENT_MAP: u32 = 8u;
 
 fn load(pixel: vec2<i32>) -> vec4<f32> {
     let limit = vec2<i32>(textureDimensions(input)) - 1;
@@ -82,6 +86,11 @@ fn recolor(straight: vec3<f32>) -> vec3<f32> {
         }
         case GRAYSCALE: {
             return vec3(dot(straight, vec3(0.299, 0.587, 0.114)));
+        }
+        case GRADIENT_MAP: {
+            let brightness = dot(straight, vec3(0.299, 0.587, 0.114));
+            let index = i32(round(clamp(brightness, 0.0, 1.0) * 255.0));
+            return textureLoad(gradient, vec2(index, 0), 0).rgb;
         }
         case POSTERIZE: {
             let steps = params.values.x - 1.0;

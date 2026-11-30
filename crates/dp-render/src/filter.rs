@@ -1,7 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 use dp_core::Filter;
 
-use crate::util::{color_pass, create_texture, fullscreen_pipeline, uniform_buffer};
+use crate::util::{color_pass, create_texture, extent, fullscreen_pipeline, uniform_buffer};
 use crate::CANVAS_FORMAT;
 
 #[repr(C)]
@@ -21,6 +21,9 @@ pub(crate) struct FilterPass {
     params: [wgpu::Buffer; 2],
     /// Holds the first pass of a blur. Created on first use.
     scratch: Option<wgpu::TextureView>,
+    /// The colours of a gradient map, 256 pixels in a row.
+    gradient_texture: wgpu::Texture,
+    gradient: wgpu::TextureView,
 }
 
 /// The shader's number for the filter and its settings as the shader wants
@@ -43,13 +46,19 @@ fn encode(filter: Filter) -> (u32, [f32; 4]) {
         Filter::Blur { radius } => (5, [radius.round(), 0.0, 0.0, 0.0]),
         Filter::Sharpen { amount } => (6, [amount, 0.0, 0.0, 0.0]),
         Filter::Mosaic { size } => (7, [size as f32, 0.0, 0.0, 0.0]),
+        Filter::GradientMap(_) => (8, [0.0; 4]),
     }
 }
 
 impl FilterPass {
     pub fn new(device: &wgpu::Device, size: (u32, u32)) -> Self {
         let buffer = |label| uniform_buffer(device, label, size_of::<Params>() as u64);
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        let (gradient_texture, gradient) =
+            create_texture(device, "gradient map", (256, 1), CANVAS_FORMAT, usage);
         Self {
+            gradient_texture,
+            gradient,
             size,
             pipeline: fullscreen_pipeline(
                 device,
@@ -76,6 +85,15 @@ impl FilterPass {
         filter: Filter,
     ) {
         let (kind, values) = encode(filter);
+        if let Filter::GradientMap(gradient) = filter.sanitized() {
+            queue.write_texture(
+                self.gradient_texture.as_image_copy(),
+                &gradient.lookup_table(),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256 * 4), rows_per_image: None },
+                extent(256, 1),
+            );
+        }
+        let gradient = &self.gradient;
         let size = self.size;
         let scratch = self.scratch.get_or_insert_with(|| {
             let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
@@ -98,6 +116,7 @@ impl FilterPass {
                     // Without a selection the slot still needs a texture.
                     texture(2, selection.unwrap_or(layer)),
                     wgpu::BindGroupEntry { binding: 3, resource: self.params[index].as_entire_binding() },
+                    texture(4, gradient),
                 ],
             });
             let mut pass = color_pass(encoder, "filter", target, wgpu::LoadOp::Load);

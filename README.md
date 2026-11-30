@@ -10,7 +10,7 @@ App de dibujo y pintura digital open source, escrita en Rust, para Windows y Lin
 - **Editor de pinceles**: forma de la punta (redonda, cuadrada o con textura), redondez, ángulo, giro con el trazo, espaciado, variación al azar de giro, tamaño y dispersión, respuesta a la presión y textura de papel. Cualquier imagen sirve como punta o como papel. Los pinceles propios se guardan con nombre y se comparten como archivos `.dpbrush`.
 - **Reglas**: líneas paralelas, puntos de fuga, círculos y elipses, hasta cuatro a la vez, con ajustes de **perspectiva** de 1, 2 y 3 puntos de fuga. **Simetría**: espejo, espejo doble, rotación y caleidoscopio. Sus tiradores se mueven sobre el lienzo.
 - **Formas**: línea, rectángulo y elipse, con el contorno trazado por el pincel actual o rellenas.
-- **Filtros** con vista previa: brillo y contraste, tono/saturación/luminosidad, desenfoque gaussiano, enfocar, mosaico, posterizar, escala de grises e invertir.
+- **Filtros** con vista previa: brillo y contraste, tono/saturación/luminosidad, desenfoque gaussiano, enfocar, mosaico, posterizar, mapa de degradado, escala de grises e invertir.
 - **Interfaz con iconos**: barra de comandos, columna de herramientas, círculo cromático con cuadrado de saturación y brillo, y **navegador** con la vista general del dibujo.
 - **Página de inicio** con la galería de dibujos recientes y un botón + para empezar uno nuevo eligiendo tamaño estándar y color del papel.
 - **Paleta de colores** propia (compatible con las paletas `.gpl` de GIMP), colores recientes y **ventana de referencia** para tener una imagen a la vista y tomar colores de ella.

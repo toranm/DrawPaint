@@ -32,6 +32,9 @@ pub enum Filter {
     Mosaic {
         size: u32,
     },
+    /// Gives each pixel the colour the gradient has at that pixel's
+    /// brightness: its start for black, its end for white.
+    GradientMap(crate::Gradient),
 }
 
 impl Filter {
@@ -41,13 +44,14 @@ impl Filter {
     pub const MOSAIC_SIZE: std::ops::RangeInclusive<u32> = 2..=128;
 
     /// One of each kind, with settings that are a sensible place to start.
-    pub const ALL: [Filter; 8] = [
+    pub const ALL: [Filter; 9] = [
         Filter::BrightnessContrast { brightness: 0.0, contrast: 0.0 },
         Filter::HueSaturation { hue: 0.0, saturation: 0.0, lightness: 0.0 },
         Filter::Blur { radius: 6.0 },
         Filter::Sharpen { amount: 1.0 },
         Filter::Mosaic { size: 12 },
         Filter::Posterize { levels: 4 },
+        Filter::GradientMap(crate::Gradient::PRESETS[1].1),
         Filter::Grayscale,
         Filter::Invert,
     ];
@@ -73,6 +77,7 @@ impl Filter {
             Filter::Mosaic { size } => {
                 Filter::Mosaic { size: size.clamp(*Self::MOSAIC_SIZE.start(), *Self::MOSAIC_SIZE.end()) }
             }
+            Filter::GradientMap(gradient) => Filter::GradientMap(gradient.sanitized()),
             Filter::Invert | Filter::Grayscale => self,
         }
     }
@@ -86,7 +91,11 @@ impl Filter {
             }
             Filter::Blur { radius } => radius < 0.5,
             Filter::Sharpen { amount } => amount == 0.0,
-            Filter::Invert | Filter::Grayscale | Filter::Posterize { .. } | Filter::Mosaic { .. } => false,
+            Filter::Invert
+            | Filter::Grayscale
+            | Filter::Posterize { .. }
+            | Filter::Mosaic { .. }
+            | Filter::GradientMap(_) => false,
         }
     }
 }
