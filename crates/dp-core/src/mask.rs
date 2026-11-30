@@ -74,7 +74,7 @@ impl Mask {
         if seed.0 >= width || seed.1 >= height {
             return mask;
         }
-        let (w, h) = (width as usize, height as usize);
+        let w = width as usize;
         let color_at = |x: usize, y: usize| -> [u8; 4] {
             let i = (y * w + x) * 4;
             [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
@@ -83,6 +83,60 @@ impl Mask {
         let matches =
             |x: usize, y: usize| color_at(x, y).iter().zip(target).all(|(c, t)| c.abs_diff(t) <= tolerance);
 
+        mask.fill_connected(seed, matches);
+        mask
+    }
+
+    /// Like [`Mask::flood`], but the area does not escape through openings
+    /// up to `gap` pixels wide in the lines around it, as happens with line
+    /// art whose strokes do not quite meet.
+    pub fn flood_closing_gaps(
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        seed: (u32, u32),
+        tolerance: u8,
+        gap: u32,
+    ) -> Self {
+        if gap == 0 || seed.0 >= width || seed.1 >= height {
+            return Self::flood(pixels, width, height, seed, tolerance);
+        }
+        assert_eq!(pixels.len(), Rect::from_size(width, height).byte_len(), "pixels do not match the size");
+        let w = width as usize;
+        let at = (seed.1 as usize * w + seed.0 as usize) * 4;
+        let target = [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]];
+        // Everything of the clicked colour, connected or not.
+        let mut similar = Self::new(width, height);
+        for (covered, pixel) in similar.data.iter_mut().zip(pixels.chunks_exact(4)) {
+            if pixel.iter().zip(target).all(|(c, t)| c.abs_diff(t) <= tolerance) {
+                *covered = 255;
+            }
+        }
+        // Pulled back from every line by half the gap, an opening that
+        // narrow is shut, and the area inside it can be found on its own.
+        let reach = gap.div_ceil(2);
+        let mut shrunk = similar.clone();
+        shrunk.invert();
+        shrunk.grow(reach);
+        shrunk.invert();
+        if shrunk.get(seed.0, seed.1) == 0 {
+            // Clicked somewhere too narrow to shut anything: an ordinary fill.
+            return Self::flood(pixels, width, height, seed, tolerance);
+        }
+        let mut core = Self::new(width, height);
+        core.fill_connected(seed, |x, y| shrunk.data[y * w + x] != 0);
+        // Back out to the lines, staying on the clicked side of them.
+        core.grow(reach);
+        core.intersect(&similar);
+        let mut area = Self::new(width, height);
+        area.fill_connected(seed, |x, y| core.data[y * w + x] != 0);
+        area
+    }
+
+    /// Covers the pixels connected to `seed` for which `matches` holds.
+    fn fill_connected(&mut self, seed: (u32, u32), matches: impl Fn(usize, usize) -> bool) {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let mask = self;
         // Scanline fill: each stack entry is a pixel whose whole horizontal
         // run gets filled at once.
         let mut stack = vec![(seed.0 as usize, seed.1 as usize)];
@@ -111,7 +165,6 @@ impl Mask {
                 }
             }
         }
-        mask
     }
 
     /// Coverage that fades from full at `start` to nothing at `end`: along
@@ -480,5 +533,43 @@ mod tests {
         mask.erase(rect, &mut pixels);
         let alphas: Vec<u8> = pixels.chunks_exact(4).map(|p| p[3]).collect();
         assert_eq!(alphas, [200, 200, 200, 0, 0, 200]);
+    }
+    #[test]
+    fn flood_can_stay_inside_lines_that_do_not_quite_meet() {
+        // A 40 × 30 white picture with a black box from (5, 5) to (25, 25)
+        // whose right side has an opening three pixels tall.
+        let (width, height) = (40u32, 30u32);
+        let mut pixels = [255u8; 4].repeat((width * height) as usize);
+        let mut ink = |x: u32, y: u32| pixels[((y * width + x) * 4) as usize..][..3].fill(0);
+        for i in 5..=25 {
+            ink(i, 5);
+            ink(i, 25);
+            ink(5, i);
+            if !(14..17).contains(&i) {
+                ink(25, i);
+            }
+        }
+        let inside = (15, 10);
+        let plain = Mask::flood(&pixels, width, height, inside, 10);
+        assert_eq!(plain.get(35, 15), 255, "an ordinary fill escapes through the opening");
+
+        let closed = Mask::flood_closing_gaps(&pixels, width, height, inside, 10, 4);
+        assert_eq!(closed.get(35, 15), 0, "stays inside");
+        assert_eq!(closed.get(2, 2), 0);
+        // And still reaches the lines and the corners of the box.
+        for (x, y) in [(6, 6), (24, 24), (6, 24), (24, 6), (15, 15), (24, 10)] {
+            assert_eq!(closed.get(x, y), 255, "{x},{y}");
+        }
+        assert_eq!(closed.get(5, 10), 0, "the line itself is not filled");
+        // An opening wider than the setting is still an opening.
+        assert_eq!(Mask::flood_closing_gaps(&pixels, width, height, inside, 10, 1).get(35, 15), 255);
+        // Outside the box, the fill does not get in either.
+        let outside = Mask::flood_closing_gaps(&pixels, width, height, (35, 15), 10, 4);
+        assert_eq!((outside.get(15, 10), outside.get(2, 2)), (0, 255));
+        // With nothing to close, it is the ordinary fill.
+        assert_eq!(Mask::flood_closing_gaps(&pixels, width, height, inside, 10, 0), plain);
+        // Clicked in a place narrower than the gap: an ordinary fill, not nothing.
+        let narrow = Mask::flood_closing_gaps(&pixels, width, height, (26, 15), 10, 12);
+        assert_eq!(narrow.get(26, 15), 255);
     }
 }

@@ -333,7 +333,8 @@ Los tests de render exigen un adaptador gráfico en CI (`DP_REQUIRE_GPU=1`): WAR
 **Fase 4 (v0.4) — en curso.**
 
 - Hecho: abrir y exportar PSD (RGB de 8 bits; capas, carpetas, modos de fusión, opacidad, visibilidad, recorte y bloqueo de alfa; lee capas sin comprimir, RLE y ZIP) y ORA (capas, carpetas, modos de fusión, opacidad y visibilidad). Un PSD escrito por DrawPaint lo abre ImageMagick, y uno escrito por ImageMagick lo abre DrawPaint. **Sin probar con Photoshop, Krita ni Clip Studio.**
-- Pendiente: herramienta de texto; perspectiva, malla y licuar; máscaras de capa; cierre de huecos en el relleno; i18n, atajos reconfigurables y preferencias.
+- Hecho: cierre de huecos en el cubo y la varita (aberturas de hasta 40 px).
+- Pendiente: herramienta de texto; perspectiva, malla y licuar; máscaras de capa; i18n, atajos reconfigurables y preferencias.
 
 Limitaciones conocidas de lo ya hecho:
 
@@ -353,7 +354,7 @@ Limitaciones conocidas de lo ya hecho:
 
 - **Transformación**: interpolación bilineal, sin filtrado al reducir mucho (puede verse dentado); sin transformación libre de esquinas, perspectiva ni malla (fase 4). Al aplicarla se pierde la selección.
 - **Selección**: bordes sin suavizar y sin difuminado, expansión ni contracción; el contorno no está animado. No se guarda en el archivo.
-- **Cubo**: sin cierre de huecos (fase 4).
+- **Cubo**: el cierre de huecos se calcula en la CPU sobre el lienzo entero; con valores altos en lienzos grandes el clic puede tardar un instante. Cerca de la abertura cerrada el relleno puede asomar unos píxeles.
 - **Carpetas**: siempre aisladas (sin modo "pasar a través"); no se pueden plegar en la lista, ni arrastrar capas con el ratón: se mueven con los botones. Una carpeta no puede recortarse a la capa inferior ni duplicarse entera.
 - **Difumino**: cada toque del pincel es una pasada de GPU, así que trazos muy rápidos con pinceles de espaciado pequeño pueden cargar equipos modestos. **Desenfoque**: alcance máximo de 8 px por pasada.
 - **Galería**: lista los últimos 24 dibujos abiertos o guardados; no explora carpetas ni permite borrar o renombrar desde ella.

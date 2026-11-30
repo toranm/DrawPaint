@@ -63,11 +63,14 @@ pub struct FloodSettings {
     pub all_layers: bool,
     /// Pixels a fill spreads past its edge, to reach under line art.
     pub grow: u32,
+    /// Openings in the surrounding lines up to this many pixels wide do not
+    /// let the area out. Zero closes none.
+    pub close_gaps: u32,
 }
 
 impl Default for FloodSettings {
     fn default() -> Self {
-        Self { tolerance: 32, all_layers: true, grow: 1 }
+        Self { tolerance: 32, all_layers: true, grow: 1, close_gaps: 0 }
     }
 }
 

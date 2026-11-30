@@ -1365,7 +1365,8 @@ impl Session {
         } else {
             self.renderer.pixels().read_rect(self.document.active(), bounds)
         };
-        Mask::flood(&reference, bounds.width, bounds.height, seed, settings.tolerance)
+        let (width, height) = (bounds.width, bounds.height);
+        Mask::flood_closing_gaps(&reference, width, height, seed, settings.tolerance, settings.close_gaps)
     }
 
     fn fill(&mut self, pos: Vec2, ui: &mut UiState) {

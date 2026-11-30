@@ -914,6 +914,10 @@ fn flood_settings(ui: &mut egui::Ui, state: &mut UiState) {
         .on_hover_text("Cuánto puede diferir un color del pulsado para contar como la misma zona.");
     ui.checkbox(&mut state.flood.all_layers, "Mirar todas las capas")
         .on_hover_text("Desactivado, solo se compara el contenido de la capa activa.");
+    ui.add(Slider::new(&mut state.flood.close_gaps, 0..=40).suffix(" px").text("Cerrar huecos"))
+        .on_hover_text(
+            "La zona no se escapa por aberturas de hasta este ancho entre líneas que no llegan a tocarse.",
+        );
 }
 
 fn selection_hint(ui: &mut egui::Ui) {
