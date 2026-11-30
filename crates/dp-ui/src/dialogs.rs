@@ -80,6 +80,8 @@ const PAPER_PRESETS: [(&str, [u8; 3]); 4] = [
     ("Gris", [128, 128, 128]),
     ("Negro", [0, 0, 0]),
 ];
+/// Canvases with a side beyond this get a warning about memory.
+const LARGE_CANVAS_SIDE: u32 = 8192;
 /// Side of the box the new canvas is previewed in, in points.
 const CANVAS_PREVIEW_SIDE: f32 = 190.0;
 
@@ -128,6 +130,16 @@ fn new_canvas(ctx: &egui::Context, state: &mut UiState, frame: &Frame<'_>, actio
                     }
                 });
                 ui.weak(format!("Máximo en este equipo: {max} px por lado"));
+                if canvas.size.iter().any(|side| *side > LARGE_CANVAS_SIDE) {
+                    let megabytes = u64::from(canvas.size[0]) * u64::from(canvas.size[1]) * 4 / (1024 * 1024);
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!(
+                            "Lienzo muy grande: cada capa ocupa {megabytes} MB de memoria de vídeo. \
+                             Con varias capas el equipo puede quedarse sin memoria."
+                        ),
+                    );
+                }
             });
             ui.add_space(8.0);
             // The canvas in miniature: its shape and the colour of its paper.

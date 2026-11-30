@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use dp_core::{LayerId, PixelStore, Rect};
 
-use crate::util::{create_texture, extent, read_rgba8, texture_origin};
+use crate::util::{create_texture, read_rgba8, write_pixels};
 use crate::CANVAS_FORMAT;
 
 pub(crate) struct LayerTexture {
@@ -42,16 +42,7 @@ impl PixelStore for LayerPixels {
         if rect.is_empty() {
             return;
         }
-        self.queue.write_texture(
-            texture_origin(&layer.texture, rect),
-            pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(rect.width * 4),
-                rows_per_image: None,
-            },
-            extent(rect.width, rect.height),
-        );
+        write_pixels(&self.queue, &layer.texture, rect, pixels, 4);
     }
 
     fn create_layer(&mut self, layer: LayerId) {

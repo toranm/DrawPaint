@@ -30,3 +30,13 @@ pub fn preferred_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu:
         .copied()
         .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
 }
+
+/// The limits to ask of a graphics adapter: the usual ones, except that
+/// textures may be as large as the adapter allows, up to the largest canvas
+/// a document can have. Each layer is one texture, so this is what decides
+/// how large a canvas can be.
+pub fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    let side = adapter.limits().max_texture_dimension_2d.min(dp_core::Document::MAX_SIDE);
+    let default = wgpu::Limits::default();
+    wgpu::Limits { max_texture_dimension_2d: side.max(default.max_texture_dimension_2d), ..default }
+}

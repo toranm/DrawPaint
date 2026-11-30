@@ -8,7 +8,7 @@ use crate::floating::FloatingLayer;
 use crate::pixels::LayerPixels;
 use crate::present::CanvasPresenter;
 use crate::stroke::{StrokeLayer, StrokeStyle};
-use crate::util::{create_texture, extent, read_rgba8, texture_origin};
+use crate::util::{create_texture, read_rgba8, write_pixels};
 
 const SELECTION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
@@ -107,16 +107,7 @@ impl CanvasRenderer {
     pub fn set_selection(&mut self, selection: Option<&Mask>) {
         self.has_selection = false;
         if let Some(mask) = selection.filter(|mask| mask.size() == self.size) {
-            self.queue.write_texture(
-                texture_origin(&self.selection_texture, self.bounds()),
-                mask.as_bytes(),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.size.0),
-                    rows_per_image: None,
-                },
-                extent(self.size.0, self.size.1),
-            );
+            write_pixels(&self.queue, &self.selection_texture, self.bounds(), mask.as_bytes(), 1);
             self.has_selection = true;
         }
         self.presenter.show_selection(self.has_selection);

@@ -1,7 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::Affine2;
 
-use crate::util::{color_pass, create_texture, extent, fullscreen_pipeline, uniform_buffer};
+use crate::util::{color_pass, create_texture, fullscreen_pipeline, uniform_buffer, write_pixels};
 use crate::CANVAS_FORMAT;
 
 #[repr(C)]
@@ -46,12 +46,7 @@ impl FloatingLayer {
         assert_eq!(pixels.len(), size.0 as usize * size.1 as usize * 4, "pixels do not match the size");
         let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         let (texture, view) = create_texture(device, "floating", size, CANVAS_FORMAT, usage);
-        queue.write_texture(
-            texture.as_image_copy(),
-            pixels,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size.0 * 4), rows_per_image: None },
-            extent(size.0, size.1),
-        );
+        write_pixels(queue, &texture, dp_core::Rect::from_size(size.0, size.1), pixels, 4);
         self.content = Some((view, size));
     }
 

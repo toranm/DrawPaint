@@ -979,3 +979,31 @@ fn gradient_map_recolours_by_brightness() {
     let gray = pixel(&renderer.pixels().read_rect(layer, full()), 10, 10);
     assert!(gray[0] == gray[1] && gray[1] == gray[2] && (80..=95).contains(&gray[0]), "{gray:?}");
 }
+
+#[test]
+fn large_layers_travel_in_strips_intact() {
+    // Big enough that a whole layer is more than one strip.
+    const SIDE: u32 = 4200;
+    let turn = GPU.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some((device, queue)) = device() else { return };
+    let document = Document::new(SIDE, SIDE).unwrap();
+    let mut renderer = CanvasRenderer::new(&device, &queue, CANVAS_FORMAT, &document);
+    let layer = document.active();
+    let bounds = Rect::from_size(SIDE, SIDE);
+    // Every row and column distinct, so a strip out of place would show.
+    let pixels: Vec<u8> = (0..SIDE * SIDE)
+        .flat_map(|index| {
+            let (x, y) = (index % SIDE, index / SIDE);
+            [(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8, 255]
+        })
+        .collect();
+    renderer.pixels().write_rect(layer, bounds, &pixels);
+    assert!(renderer.pixels().read_rect(layer, bounds) == pixels);
+    // A part that crosses the boundary between strips.
+    let part = Rect::new(100, 3900, 50, 200);
+    let read = renderer.pixels().read_rect(layer, part);
+    let row = |y: u32| &pixels[((y * SIDE + 100) * 4) as usize..][..200];
+    assert_eq!(&read[..200], row(3900));
+    assert_eq!(&read[199 * 200..], row(4099));
+    drop(turn);
+}

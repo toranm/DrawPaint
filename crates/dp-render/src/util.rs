@@ -103,6 +103,48 @@ pub(crate) fn fullscreen_pipeline(
     })
 }
 
+/// Most bytes moved to or from the GPU in one piece. A whole layer of a
+/// very large canvas is more than a single buffer may hold, so it travels
+/// in horizontal strips.
+const STRIP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// `rect` cut into horizontal strips of at most [`STRIP_BYTES`] each (or a
+/// single row, if one row is larger than that).
+pub(crate) fn strips(rect: Rect) -> impl Iterator<Item = Rect> {
+    let row_bytes = u64::from(rect.width.max(1)) * 4;
+    let rows = (STRIP_BYTES / row_bytes).clamp(1, u64::from(u32::MAX)) as u32;
+    (0..rect.height.div_ceil(rows)).map(move |strip| {
+        let top = strip * rows;
+        Rect::new(rect.x, rect.y + top, rect.width, rows.min(rect.height - top))
+    })
+}
+
+/// Uploads tightly packed `pixels`, of `bytes_per_pixel` each, into `rect`
+/// of `texture`, strip by strip.
+pub(crate) fn write_pixels(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    rect: Rect,
+    pixels: &[u8],
+    bytes_per_pixel: u32,
+) {
+    let row_bytes = (rect.width * bytes_per_pixel) as usize;
+    assert_eq!(pixels.len(), row_bytes * rect.height as usize, "pixel data does not match its rectangle");
+    for strip in strips(rect) {
+        let start = (strip.y - rect.y) as usize * row_bytes;
+        queue.write_texture(
+            texture_origin(texture, strip),
+            &pixels[start..start + row_bytes * strip.height as usize],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes as u32),
+                rows_per_image: None,
+            },
+            extent(strip.width, strip.height),
+        );
+    }
+}
+
 /// Copies a rectangle of an RGBA8 texture back to the CPU as tightly packed
 /// rows. Blocks until the GPU has finished, so it is not for the stroke path.
 pub(crate) fn read_rgba8(
@@ -114,6 +156,21 @@ pub(crate) fn read_rgba8(
     if rect.is_empty() {
         return Vec::new();
     }
+    let mut pixels = Vec::with_capacity(rect.byte_len());
+    for strip in strips(rect) {
+        read_strip(device, queue, texture, strip, &mut pixels);
+    }
+    pixels
+}
+
+/// Appends the pixels of `rect`, which must fit in one buffer, to `pixels`.
+fn read_strip(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    rect: Rect,
+    pixels: &mut Vec<u8>,
+) {
     const BYTES_PER_PIXEL: u32 = 4;
     let unpadded_row = rect.width * BYTES_PER_PIXEL;
     let padded_row = unpadded_row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -144,9 +201,26 @@ pub(crate) fn read_rgba8(
     device.poll(wgpu::PollType::wait_indefinitely()).expect("wait for readback");
 
     let mapped = slice.get_mapped_range().expect("readback buffer is mapped");
-    let mut pixels = Vec::with_capacity(rect.byte_len());
     for row in mapped.chunks_exact(padded_row as usize) {
         pixels.extend_from_slice(&row[..unpadded_row as usize]);
     }
-    pixels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_cover_a_rectangle_exactly() {
+        // 5000 px wide: 20 kB a row, so 3355 rows fit in a strip.
+        let rect = Rect::new(7, 11, 5000, 9000);
+        let strips: Vec<Rect> = strips(rect).collect();
+        assert_eq!(strips.len(), 3);
+        assert!(strips.iter().all(|s| s.x == 7 && s.width == 5000 && s.byte_len() as u64 <= STRIP_BYTES));
+        assert_eq!(strips[0].y, 11);
+        assert!(strips.windows(2).all(|pair| pair[0].y + pair[0].height == pair[1].y));
+        assert_eq!(strips.iter().map(|s| s.height).sum::<u32>(), 9000);
+        // Small rectangles travel whole.
+        assert_eq!(super::strips(Rect::new(0, 0, 64, 64)).collect::<Vec<_>>(), vec![Rect::new(0, 0, 64, 64)]);
+    }
 }

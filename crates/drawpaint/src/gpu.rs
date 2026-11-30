@@ -26,10 +26,11 @@ impl Gpu {
         .context("no compatible graphics adapter")?;
         tracing::info!(adapter = ?adapter.get_info(), "using graphics adapter");
 
-        let (device, queue) = pollster::block_on(
-            adapter
-                .request_device(&wgpu::DeviceDescriptor { label: Some("drawpaint"), ..Default::default() }),
-        )
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("drawpaint"),
+            required_limits: dp_render::device_limits(&adapter),
+            ..Default::default()
+        }))
         .context("create graphics device")?;
 
         let capabilities = surface.get_capabilities(&adapter);
