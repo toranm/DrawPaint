@@ -3709,7 +3709,11 @@ mod tests {
             session.modified = false;
             session.open_path(&path).unwrap();
             // The same picture, from the same layers plus one for the paper.
-            assert_eq!(flat(&mut session), picture, "{extension}");
+            // To within the rounding of soft edges: these formats keep
+            // straight colour, and graphics drivers round differently.
+            let reopened = flat(&mut session);
+            let worst = reopened.iter().zip(&picture).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(worst <= 2, "{extension}: off by {worst}");
             let mut expected = vec!["Fondo".to_owned()];
             expected.extend(names.iter().cloned());
             assert_eq!(layer_names(&session), expected, "{extension}");
