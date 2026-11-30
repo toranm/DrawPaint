@@ -2435,7 +2435,7 @@ mod tests {
 
         ui.tool = Tool::Fill;
         ui.color = [0.0, 0.0, 1.0];
-        ui.flood = FloodSettings { tolerance: 16, all_layers: true, grow: 0 };
+        ui.flood = FloodSettings { tolerance: 16, all_layers: true, grow: 0, close_gaps: 0 };
         click(&mut session, &mut ui, 30.0, 5.0);
         let image = flat(&mut session);
         assert_eq!(pixel(&image, 30, 5), BLUE);
@@ -2554,7 +2554,7 @@ mod tests {
         divided_canvas(&mut session, &mut ui);
 
         ui.tool = Tool::SelectWand;
-        ui.flood = FloodSettings { tolerance: 16, all_layers: true, grow: 0 };
+        ui.flood = FloodSettings { tolerance: 16, all_layers: true, grow: 0, close_gaps: 0 };
         click(&mut session, &mut ui, 30.0, 40.0);
         let selection = session.document.selection().unwrap();
         assert_eq!(selection.get(30, 40), 255);
@@ -2582,7 +2582,7 @@ mod tests {
 
         // Fill and delete obey the lock too.
         ui.tool = Tool::Fill;
-        ui.flood = FloodSettings { tolerance: 16, all_layers: true, grow: 0 };
+        ui.flood = FloodSettings { tolerance: 16, all_layers: true, grow: 0, close_gaps: 0 };
         click(&mut session, &mut ui, 5.0, 5.0);
         session.apply(Action::ClearSelected, CANVAS_AREA);
         let image = flat(&mut session);
@@ -2633,7 +2633,7 @@ mod tests {
         drag(session, ui, (10.0, 10.0), (20.0, 20.0), Combine::Replace);
         ui.tool = Tool::Fill;
         ui.color = [1.0, 0.0, 0.0];
-        ui.flood = FloodSettings { tolerance: 0, all_layers: false, grow: 0 };
+        ui.flood = FloodSettings { tolerance: 0, all_layers: false, grow: 0, close_gaps: 0 };
         click(session, ui, 15.0, 15.0);
         session.apply(Action::Deselect, CANVAS_AREA);
     }
@@ -2896,7 +2896,7 @@ mod tests {
         drag(&mut session, &mut ui, (10.0, 10.0), (40.0, 20.0), Combine::Replace);
         ui.tool = Tool::Fill;
         ui.color = [1.0, 0.0, 0.0];
-        ui.flood = FloodSettings { tolerance: 0, all_layers: false, grow: 0 };
+        ui.flood = FloodSettings { tolerance: 0, all_layers: false, grow: 0, close_gaps: 0 };
         click(&mut session, &mut ui, 15.0, 15.0);
         session.apply(Action::Deselect, CANVAS_AREA);
 
@@ -2930,7 +2930,7 @@ mod tests {
         let Some((_turn, mut session)) = session() else { return };
         let mut ui = UiState::default();
         // Red on the left half of a 20 px wide block, blue on the right.
-        ui.flood = FloodSettings { tolerance: 0, all_layers: false, grow: 0 };
+        ui.flood = FloodSettings { tolerance: 0, all_layers: false, grow: 0, close_gaps: 0 };
         for (x, color) in [(10.0, [1.0, 0.0, 0.0]), (20.0, [0.0, 0.0, 1.0])] {
             ui.tool = Tool::SelectRect;
             drag(&mut session, &mut ui, (x, 10.0), (x + 10.0, 20.0), Combine::Replace);
