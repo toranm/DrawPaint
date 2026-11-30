@@ -82,14 +82,18 @@ pub struct PointerContext {
     pub constrain: bool,
 }
 
+/// Screen distance, in pixels, a stroke travels before it is decided which
+/// of several rulers it follows.
+const RULER_CHOICE_DISTANCE: f32 = 8.0;
 /// Screen distance, in pixels, from a guide's centre to its angle handle.
 const GUIDE_KNOB_DISTANCE: f32 = 72.0;
 
 /// A handle of the rulers and symmetry that can be dragged on the canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GuideHandle {
-    RulerCenter,
-    RulerAngle,
+    /// Of the ruler in this slot.
+    RulerCenter(usize),
+    RulerAngle(usize),
     SymmetryCenter,
     SymmetryAngle,
 }
@@ -200,7 +204,11 @@ struct Stroke {
     rect: Rect,
     /// Where the stroke began, which decides the line a ruler holds it to.
     start: Vec2,
-    ruler: Ruler,
+    /// The rulers that are on. The stroke follows one of them.
+    rulers: Vec<Ruler>,
+    /// The ruler being followed, once the stroke has moved far enough to
+    /// tell which.
+    ruler: Option<Ruler>,
     /// Where symmetry repeats the stroke, besides where it is drawn.
     copies: Vec<Affine2>,
     /// The stroke outlines this shape instead of following the pointer.
@@ -378,17 +386,22 @@ impl Session {
     /// The guides' handles and where they are, the ones drawn on top first.
     fn guide_handles(&self) -> Vec<(GuideHandle, Vec2)> {
         let reach = GUIDE_KNOB_DISTANCE / self.view.zoom;
-        let Guides { ruler, symmetry, .. } = self.guides;
+        let Guides { rulers, symmetry, .. } = self.guides;
         let mut handles = Vec::new();
-        if ruler.kind.uses_angle() {
-            handles.push((GuideHandle::RulerAngle, ruler.center + Vec2::from_angle(ruler.angle) * reach));
+        for (slot, ruler) in rulers.iter().enumerate() {
+            if ruler.kind.uses_angle() {
+                let at = ruler.center + Vec2::from_angle(ruler.angle) * reach;
+                handles.push((GuideHandle::RulerAngle(slot), at));
+            }
         }
         if symmetry.is_on() {
             let up = Vec2::from_angle(symmetry.angle - std::f32::consts::FRAC_PI_2);
             handles.push((GuideHandle::SymmetryAngle, symmetry.center + up * reach));
         }
-        if ruler.is_on() {
-            handles.push((GuideHandle::RulerCenter, ruler.center));
+        for (slot, ruler) in rulers.iter().enumerate() {
+            if ruler.is_on() {
+                handles.push((GuideHandle::RulerCenter(slot), ruler.center));
+            }
         }
         if symmetry.is_on() {
             handles.push((GuideHandle::SymmetryCenter, symmetry.center));
@@ -403,13 +416,13 @@ impl Session {
             return GuideOverlay::default();
         }
         let reach = self.document.size().length();
-        let Guides { ruler, symmetry, editing } = self.guides;
+        let Guides { rulers, symmetry, editing } = self.guides;
         let handles = if editing {
             let anchored = |(handle, at)| {
                 let anchor = match handle {
-                    GuideHandle::RulerAngle => Some(ruler.center),
+                    GuideHandle::RulerAngle(slot) => Some(rulers[slot].center),
                     GuideHandle::SymmetryAngle => Some(symmetry.center),
-                    GuideHandle::RulerCenter | GuideHandle::SymmetryCenter => None,
+                    GuideHandle::RulerCenter(_) | GuideHandle::SymmetryCenter => None,
                 };
                 (at, anchor)
             };
@@ -417,7 +430,11 @@ impl Session {
         } else {
             Vec::new()
         };
-        let ruler = if tool == Tool::Brush { ruler.outline(reach) } else { Vec::new() };
+        let ruler = if tool == Tool::Brush {
+            rulers.iter().flat_map(|ruler| ruler.outline(reach)).collect()
+        } else {
+            Vec::new()
+        };
         GuideOverlay { ruler, symmetry: symmetry.outline(reach), handles }
     }
 
@@ -433,11 +450,13 @@ impl Session {
                     .map(|(handle, _)| handle);
             }
             Phase::Move => {
-                let Guides { ruler, symmetry, .. } = &mut self.guides;
+                let Guides { rulers, symmetry, .. } = &mut self.guides;
                 match self.guide_drag {
-                    Some(GuideHandle::RulerCenter) => ruler.center = pos,
+                    Some(GuideHandle::RulerCenter(slot)) => rulers[slot].center = pos,
                     Some(GuideHandle::SymmetryCenter) => symmetry.center = pos,
-                    Some(GuideHandle::RulerAngle) => ruler.angle = (pos - ruler.center).to_angle(),
+                    Some(GuideHandle::RulerAngle(slot)) => {
+                        rulers[slot].angle = (pos - rulers[slot].center).to_angle();
+                    }
                     Some(GuideHandle::SymmetryAngle) => {
                         symmetry.angle = (pos - symmetry.center).to_angle() + std::f32::consts::FRAC_PI_2;
                     }
@@ -792,9 +811,22 @@ impl Session {
                         (shape.end, shape.constrain) = (pos, context.constrain);
                         self.redraw_shape();
                     } else {
-                        let pos = stroke.ruler.snap(stroke.start, pos);
-                        stroke.builder.extend(pos, sample.pressure, &mut self.dab_scratch);
-                        self.flush_dabs();
+                        if stroke.ruler.is_none() && !stroke.rulers.is_empty() {
+                            // Which ruler the stroke follows shows once it
+                            // has set off in some direction.
+                            let moved = pos.distance(stroke.start) * self.view.zoom;
+                            if moved >= RULER_CHOICE_DISTANCE {
+                                stroke.ruler =
+                                    dp_core::guides::nearest_ruler(&stroke.rulers, stroke.start, pos);
+                            }
+                        }
+                        let free = stroke.rulers.is_empty();
+                        if let Some(pos) =
+                            stroke.ruler.map(|r| r.snap(stroke.start, pos)).or(free.then_some(pos))
+                        {
+                            stroke.builder.extend(pos, sample.pressure, &mut self.dab_scratch);
+                            self.flush_dabs();
+                        }
                     }
                 }
                 if let Some((_, end)) = &mut self.gradient_drag {
@@ -978,16 +1010,30 @@ impl Session {
         };
         // A ruler, like a shape, is followed exactly: smoothing would pull
         // the stroke off it.
-        let ruler = if shape.is_some() { Ruler::new(Vec2::ZERO) } else { self.guides.ruler };
+        let rulers: Vec<Ruler> = match shape {
+            Some(_) => Vec::new(),
+            None => self.guides.rulers.iter().copied().filter(Ruler::is_on).collect(),
+        };
+        // With a single ruler there is nothing to choose.
+        let ruler = if let [only] = rulers[..] { Some(only) } else { None };
         let mut params = ui.brush;
-        if shape.is_some() || ruler.is_on() {
+        if shape.is_some() || !rulers.is_empty() {
             params.stabilizer = 0.0;
         }
         let copies = self.guides.symmetry.transforms().split_off(1);
         self.renderer.begin_stroke();
         let builder = StrokeBuilder::begin(params, pos, sample.pressure, &mut self.dab_scratch);
-        let stroke =
-            Stroke { builder, layer: layer.id, style, rect: Rect::EMPTY, start: pos, ruler, copies, shape };
+        let stroke = Stroke {
+            builder,
+            layer: layer.id,
+            style,
+            rect: Rect::EMPTY,
+            start: pos,
+            rulers,
+            ruler,
+            copies,
+            shape,
+        };
         self.stroke = Some(stroke);
         if shape.is_some() {
             self.redraw_shape();
@@ -3228,7 +3274,7 @@ mod tests {
         let mut ui = UiState::default();
         hard_brush(&mut ui, [1.0, 0.0, 0.0]);
         ui.brush.size = 4.0;
-        guides(&mut session, |guides| guides.ruler.kind = dp_core::RulerKind::Parallel);
+        guides(&mut session, |guides| guides.rulers[0].kind = dp_core::RulerKind::Parallel);
 
         session.pointer(&sample(Phase::Down, 8.0, 20.0), PAINT, &mut ui);
         session.pointer(&sample(Phase::Move, 30.0, 34.0), PAINT, &mut ui);
@@ -3386,5 +3432,42 @@ mod tests {
         session.apply(Action::ApplyFilter, CANVAS_AREA);
         let pixels = flat(&mut session);
         assert_ne!(pixel(&pixels, 20, 20), pixel(&pixels, 40, 20));
+    }
+    #[test]
+    fn perspective_rulers_pick_a_line_by_the_stroke_direction() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        hard_brush(&mut ui, [1.0, 0.0, 0.0]);
+        ui.brush.size = 3.0;
+        // One vanishing point at the centre (32, 24), plus level and upright lines.
+        guides(&mut session, |guides| guides.rulers = Guides::perspective(64, 48, 1));
+
+        // Setting off sideways with a wobble: a level line.
+        session.pointer(&sample(Phase::Down, 6.0, 40.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Move, 9.0, 40.5), PAINT, &mut ui);
+        // Too short to tell the direction yet: nothing more is drawn.
+        session.pointer(&sample(Phase::Move, 20.0, 41.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Move, 40.0, 44.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Up, 40.0, 44.0), PAINT, &mut ui);
+        // Setting off upwards: an upright line.
+        session.pointer(&sample(Phase::Down, 58.0, 40.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Move, 59.0, 20.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Up, 59.0, 20.0), PAINT, &mut ui);
+        // Setting off towards the centre from a corner: a line to the point.
+        session.pointer(&sample(Phase::Down, 4.0, 3.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Move, 20.0, 13.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Up, 20.0, 13.0), PAINT, &mut ui);
+
+        let pixels = flat(&mut session);
+        assert_eq!(pixel(&pixels, 38, 40), RED);
+        assert_eq!(pixel(&pixels, 38, 43), WHITE);
+        assert_eq!(pixel(&pixels, 58, 22), RED);
+        assert_eq!(pixel(&pixels, 61, 22), WHITE);
+        // (18, 13.5) lies on the line from (4, 3) to (32, 24).
+        assert_eq!(pixel(&pixels, 18, 13), RED);
+        assert_eq!(pixel(&pixels, 19, 10), WHITE);
+        // Each ruler that is on has a handle to drag.
+        guides(&mut session, |guides| guides.editing = true);
+        assert_eq!(session.guide_overlay(Tool::Brush).handles.len(), 5);
     }
 }

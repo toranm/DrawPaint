@@ -642,27 +642,68 @@ fn guide_settings(ui: &mut egui::Ui, tool: Tool, frame: &Frame<'_>, actions: &mu
     if symmetry.is_on() {
         ui.add(angle_slider(&mut symmetry.angle, "Ángulo"));
     }
-    // The ruler guides the hand; shapes are already exact.
+    // Rulers guide the hand; shapes are already exact.
     if tool == Tool::Brush {
-        ui.heading("Regla");
-        let ruler = &mut guides.ruler;
-        egui::ComboBox::from_id_salt("ruler").selected_text(ruler_name(ruler.kind)).show_ui(ui, |ui| {
-            for kind in RulerKind::ALL {
-                ui.selectable_value(&mut ruler.kind, kind, ruler_name(kind));
+        ui.heading("Reglas");
+        let (width, height) = (frame.document.width(), frame.document.height());
+        let mut removed = None;
+        for (slot, ruler) in guides.rulers.iter_mut().enumerate().filter(|(_, ruler)| ruler.is_on()) {
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt(("ruler", slot)).selected_text(ruler_name(ruler.kind)).show_ui(
+                    ui,
+                    |ui| {
+                        for kind in RulerKind::ALL.into_iter().filter(|kind| *kind != RulerKind::Off) {
+                            ui.selectable_value(&mut ruler.kind, kind, ruler_name(kind));
+                        }
+                    },
+                );
+                if ui.button("Quitar").clicked() {
+                    removed = Some(slot);
+                }
+            });
+            if ruler.kind.uses_angle() {
+                ui.add(angle_slider(&mut ruler.angle, "Ángulo"));
             }
-        });
-        if ruler.kind.uses_angle() {
-            ui.add(angle_slider(&mut ruler.angle, "Ángulo"));
+            if ruler.kind == RulerKind::Ellipse {
+                ui.add(percent_slider(&mut ruler.ratio, "Proporción"));
+            }
         }
-        if ruler.kind == RulerKind::Ellipse {
-            ui.add(percent_slider(&mut ruler.ratio, "Proporción"));
+        if let Some(slot) = removed {
+            guides.rulers[slot].kind = RulerKind::Off;
+        }
+        let free = guides.rulers.iter().position(|ruler| !ruler.is_on());
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(free.is_some(), Button::new("Añadir regla")).clicked() {
+                if let Some(slot) = free {
+                    guides.rulers[slot] =
+                        dp_core::Ruler { kind: RulerKind::Parallel, ..centered.rulers[slot] };
+                }
+            }
+            ui.menu_button("Perspectiva", |ui| {
+                for (points, label) in
+                    [(1, "1 punto de fuga"), (2, "2 puntos de fuga"), (3, "3 puntos de fuga")]
+                {
+                    if ui.button(label).clicked() {
+                        guides.rulers = Guides::perspective(width, height, points);
+                    }
+                }
+            })
+            .response
+            .on_hover_text(
+                "Sustituye las reglas por las de una perspectiva. Los puntos de fuga se arrastran.",
+            );
+        });
+        if guides.rulers.iter().filter(|ruler| ruler.is_on()).count() > 1 {
+            ui.weak("Cada trazo sigue la regla que mejor encaja con su dirección inicial.");
         }
     }
     if guides.any_on() {
         ui.checkbox(&mut guides.editing, "Mover guías en el lienzo")
             .on_hover_text("Mientras está activo, el puntero arrastra los tiradores en vez de pintar.");
         if ui.button("Centrar guías").clicked() {
-            guides.ruler.center = centered.ruler.center;
+            for ruler in &mut guides.rulers {
+                ruler.center = centered.rulers[0].center;
+            }
             guides.symmetry.center = centered.symmetry.center;
         }
     } else {
@@ -687,7 +728,7 @@ fn ruler_name(kind: RulerKind) -> &'static str {
     match kind {
         RulerKind::Off => "Sin regla",
         RulerKind::Parallel => "Líneas paralelas",
-        RulerKind::Radial => "Líneas radiales",
+        RulerKind::Radial => "Punto de fuga",
         RulerKind::Circle => "Círculos",
         RulerKind::Ellipse => "Elipses",
     }

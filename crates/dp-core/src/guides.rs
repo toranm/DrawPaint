@@ -121,7 +121,7 @@ impl Ruler {
         match self.kind {
             RulerKind::Off => Vec::new(),
             RulerKind::Parallel => vec![line(self.angle)],
-            RulerKind::Radial => (0..4).map(|spoke| line(spoke as f32 * TAU / 8.0)).collect(),
+            RulerKind::Radial => (0..6).map(|spoke| line(spoke as f32 * TAU / 12.0)).collect(),
             RulerKind::Circle => vec![ellipse(reach * 0.1, 1.0), ellipse(reach * 0.2, 1.0)],
             RulerKind::Ellipse => {
                 vec![ellipse(reach * 0.1, self.ratio()), ellipse(reach * 0.2, self.ratio())]
@@ -262,10 +262,23 @@ impl Symmetry {
     }
 }
 
+/// Most rulers a canvas has at once.
+pub const MAX_RULERS: usize = 4;
+
+/// The ruler, among several, that a stroke from `start` is following now
+/// that the pointer is at `pos`: the one that has to move the pointer
+/// least. `None` if no ruler is on.
+pub fn nearest_ruler(rulers: &[Ruler], start: Vec2, pos: Vec2) -> Option<Ruler> {
+    let off_by = |ruler: &Ruler| ruler.snap(start, pos).distance_squared(pos);
+    rulers.iter().filter(|ruler| ruler.is_on()).min_by(|a, b| off_by(a).total_cmp(&off_by(b))).copied()
+}
+
 /// The drawing aids of a canvas.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Guides {
-    pub ruler: Ruler,
+    /// Each stroke follows whichever of the rulers that are on fits the way
+    /// it sets off.
+    pub rulers: [Ruler; MAX_RULERS],
     pub symmetry: Symmetry,
     /// The pointer moves the guides' handles instead of drawing.
     pub editing: bool,
@@ -275,11 +288,35 @@ impl Guides {
     /// Everything off, centred on a canvas of the given size.
     pub fn centered(width: u32, height: u32) -> Self {
         let center = Vec2::new(width as f32, height as f32) * 0.5;
-        Self { ruler: Ruler::new(center), symmetry: Symmetry::new(center), editing: false }
+        Self { rulers: [Ruler::new(center); MAX_RULERS], symmetry: Symmetry::new(center), editing: false }
+    }
+
+    /// Rulers for drawing in perspective with one, two or three vanishing
+    /// points on a canvas of the given size. The points start where they
+    /// are usually wanted and are meant to be dragged into place.
+    pub fn perspective(width: u32, height: u32, points: usize) -> [Ruler; MAX_RULERS] {
+        let size = Vec2::new(width as f32, height as f32);
+        let ruler =
+            |kind, at: Vec2, angle| Ruler { kind, center: size * at, angle, ..Ruler::new(size * 0.5) };
+        let vanishing = |x, y| ruler(RulerKind::Radial, Vec2::new(x, y), 0.0);
+        let parallel = |angle| ruler(RulerKind::Parallel, Vec2::splat(0.5), angle);
+        let off = ruler(RulerKind::Off, Vec2::splat(0.5), 0.0);
+        match points {
+            // Depth runs to the point; width and height stay square on.
+            0 | 1 => [vanishing(0.5, 0.5), parallel(0.0), parallel(FRAC_PI_2), off],
+            // Both horizontal directions recede; uprights stay upright.
+            2 => [vanishing(-0.25, 0.5), vanishing(1.25, 0.5), parallel(FRAC_PI_2), off],
+            // Uprights converge too, here below the picture.
+            _ => [vanishing(-0.25, 0.4), vanishing(1.25, 0.4), vanishing(0.5, 2.0), off],
+        }
+    }
+
+    pub fn any_ruler_on(&self) -> bool {
+        self.rulers.iter().any(Ruler::is_on)
     }
 
     pub fn any_on(&self) -> bool {
-        self.ruler.is_on() || self.symmetry.is_on()
+        self.any_ruler_on() || self.symmetry.is_on()
     }
 }
 
@@ -330,6 +367,33 @@ mod tests {
             let value = (p.x / 20.0).powi(2) + (p.y / 10.0).powi(2);
             assert!((value - 1.0).abs() < 1e-3, "{value}");
         }
+    }
+
+    #[test]
+    fn strokes_follow_the_ruler_that_fits_their_direction() {
+        let rulers = Guides::perspective(200, 100, 2);
+        let start = vec2(100.0, 80.0);
+        // Setting off upwards: the uprights.
+        let up = nearest_ruler(&rulers, start, vec2(101.0, 60.0)).unwrap();
+        assert_eq!(up.kind, RulerKind::Parallel);
+        assert!(close(up.snap(start, vec2(101.0, 60.0)), vec2(100.0, 60.0)));
+        // Setting off towards a vanishing point: that point's ruler.
+        for (index, towards) in [(0, vec2(60.0, 73.0)), (1, vec2(140.0, 73.0))] {
+            let chosen = nearest_ruler(&rulers, start, towards).unwrap();
+            assert_eq!(chosen, rulers[index]);
+            // The snapped point is on the line from the start to the point.
+            let snapped = chosen.snap(start, towards);
+            let along = (chosen.center - start).normalize();
+            assert!((snapped - start).perp_dot(along).abs() < 1e-2);
+        }
+        assert_eq!(nearest_ruler(&Guides::centered(10, 10).rulers, start, start), None);
+        // One point: depth, plus square-on width and height.
+        let one = Guides::perspective(200, 100, 1);
+        assert_eq!(nearest_ruler(&one, start, vec2(140.0, 82.0)).unwrap().angle, 0.0);
+        assert_eq!(
+            Guides::perspective(200, 100, 3).iter().filter(|r| r.kind == RulerKind::Radial).count(),
+            3
+        );
     }
 
     #[test]
