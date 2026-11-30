@@ -286,6 +286,8 @@ pub enum Action {
     Redo,
     FitView,
     ActualSize,
+    /// Multiplies the zoom of the canvas, about the middle of its area.
+    Zoom(f32),
     ResetRotation,
     AddLayer,
     /// Adds an empty folder above the active layer.

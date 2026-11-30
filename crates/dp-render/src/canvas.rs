@@ -127,6 +127,13 @@ impl CanvasRenderer {
         self.stroke.begin();
     }
 
+    /// Makes the stroke in progress a gradient over the whole canvas, full
+    /// at `start` and fading to nothing at `end`; in circles around `start`
+    /// if `radial`. It is shown and committed like any stroke.
+    pub fn set_gradient(&mut self, start: Vec2, end: Vec2, radial: bool) {
+        self.stroke.gradient(&self.device, &self.queue, start.to_array(), end.to_array(), radial);
+    }
+
     /// Adds dabs to the stroke in progress.
     pub fn queue_dabs(&mut self, dabs: &[Dab]) {
         self.stroke.queue(0, dabs);

@@ -196,6 +196,15 @@ enum SelectionDrag {
     Lasso { points: Vec<Vec2>, combine: Combine },
 }
 
+/// A gradient being dragged out, shown on its layer as it will be.
+struct GradientDrag {
+    /// In canvas pixels.
+    start: Vec2,
+    end: Vec2,
+    layer: LayerId,
+    style: StrokeStyle,
+}
+
 struct Stroke {
     builder: StrokeBuilder,
     layer: LayerId,
@@ -230,8 +239,8 @@ pub struct Session {
     fit_pending: bool,
     stroke: Option<Stroke>,
     selection_drag: Option<SelectionDrag>,
-    /// Start and end of the gradient being dragged out, in canvas pixels.
-    gradient_drag: Option<(Vec2, Vec2)>,
+    /// The gradient being dragged out.
+    gradient_drag: Option<GradientDrag>,
     /// The filled shape being dragged out.
     fill_drag: Option<Shape>,
     guides: Guides,
@@ -354,8 +363,8 @@ impl Session {
     /// Outlines of what is being dragged out, as closed polygons in canvas
     /// coordinates: a selection, a gradient or a filled shape.
     pub fn drag_preview(&self) -> Vec<Vec<Vec2>> {
-        if let Some((start, end)) = self.gradient_drag {
-            // A gradient shows as the line it will follow.
+        if let Some(GradientDrag { start, end, .. }) = self.gradient_drag {
+            // Besides the gradient itself, the line it follows.
             return vec![vec![start, end]];
         }
         if let Some(shape) = &self.fill_drag {
@@ -786,7 +795,7 @@ impl Session {
             Phase::Down if context.may_start => match ui.tool {
                 Tool::Brush => self.begin_stroke(pos, sample, ui, None),
                 Tool::Fill => self.fill(pos, ui),
-                Tool::Gradient => self.gradient_drag = Some((pos, pos)),
+                Tool::Gradient => self.begin_gradient(pos, ui),
                 Tool::Shape => {
                     let shape = Shape { kind: ui.shape, start: pos, end: pos, constrain: context.constrain };
                     if ui.shape_filled && ui.shape.is_closed() {
@@ -829,8 +838,10 @@ impl Session {
                         }
                     }
                 }
-                if let Some((_, end)) = &mut self.gradient_drag {
-                    *end = pos;
+                if let Some(drag) = &mut self.gradient_drag {
+                    drag.end = pos;
+                    self.renderer.set_gradient(drag.start, drag.end, ui.radial_gradient);
+                    self.composite_dirty = true;
                 }
                 if let Some(shape) = &mut self.fill_drag {
                     (shape.end, shape.constrain) = (pos, context.constrain);
@@ -855,7 +866,7 @@ impl Session {
 
     /// Abandons the stroke or drag in progress, as if it had never begun.
     pub fn cancel_stroke(&mut self) {
-        if self.stroke.take().is_some() {
+        if self.stroke.take().is_some() || self.gradient_drag.is_some() {
             // Nothing was committed: emptying the stroke buffer is enough.
             self.renderer.begin_stroke();
             self.dab_scratch.clear();
@@ -1366,18 +1377,33 @@ impl Session {
         self.edit_pixels(layer.id, rect, |pixels| area.paint(rect, pixels, color, 1.0, alpha_lock));
     }
 
-    /// Paints the dragged gradient onto the active layer.
-    fn finish_gradient(&mut self, ui: &UiState) {
-        let Some((start, end)) = self.gradient_drag.take() else { return };
+    /// Starts dragging out a gradient on the active layer.
+    fn begin_gradient(&mut self, pos: Vec2, ui: &mut UiState) {
+        self.finish_stroke();
         let Some(layer) = self.paintable_layer() else { return };
-        let bounds = self.renderer.bounds();
-        let mut area = Mask::gradient(bounds.width, bounds.height, start, end, ui.radial_gradient);
-        if let Some(selection) = self.document.selection() {
-            area.intersect(selection);
+        let style = StrokeStyle {
+            opacity: ui.brush.opacity,
+            alpha_lock: layer.props.alpha_lock,
+            ..StrokeStyle::plain(ui.color, 0.0)
+        };
+        self.renderer.set_gradient(pos, pos, ui.radial_gradient);
+        self.gradient_drag = Some(GradientDrag { start: pos, end: pos, layer: layer.id, style });
+    }
+
+    /// Paints the dragged gradient onto its layer, exactly as it was shown.
+    fn finish_gradient(&mut self, ui: &mut UiState) {
+        let Some(GradientDrag { start, end, layer, style }) = self.gradient_drag.take() else { return };
+        self.composite_dirty = true;
+        // A click without dragging paints nothing.
+        if start.distance(end) < 1.0 {
+            self.renderer.begin_stroke();
+            return;
         }
-        let rect = area.bounds();
-        let (color, alpha_lock) = (ui.color, layer.props.alpha_lock);
-        self.edit_pixels(layer.id, rect, |pixels| area.paint(rect, pixels, color, 1.0, alpha_lock));
+        ui.note_color_used();
+        let bounds = self.renderer.bounds();
+        let before = self.renderer.commit_stroke(layer, bounds, style);
+        self.history.record(Edit::Pixels { layer, snapshot: Snapshot::new(bounds, &before) });
+        self.mark_modified();
     }
 
     /// Fills the dragged shape, and the copies symmetry makes of it, on the
@@ -1671,7 +1697,8 @@ impl Session {
         }
 
         // Everything below changes or reads the document as a whole.
-        let view_only = matches!(action, Action::FitView | Action::ActualSize | Action::ResetRotation);
+        let view_only =
+            matches!(action, Action::FitView | Action::ActualSize | Action::Zoom(_) | Action::ResetRotation);
         if !view_only {
             self.finish_stroke();
             // Anything else acts on the layers as they are, so content
@@ -1687,6 +1714,10 @@ impl Session {
             }
             Action::ActualSize => {
                 self.view.set_zoom_about(center, 1.0);
+                false
+            }
+            Action::Zoom(factor) => {
+                self.view.zoom_about(center, factor);
                 false
             }
             Action::ResetRotation => {
@@ -2036,6 +2067,8 @@ impl Session {
 
     fn composite(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let stroke = self.stroke.as_ref().map(|stroke| (stroke.layer, Preview::Stroke(stroke.style)));
+        let gradient = self.gradient_drag.as_ref().map(|drag| (drag.layer, Preview::Stroke(drag.style)));
+        let stroke = stroke.or(gradient);
         let lifted = self.transform.as_ref().map(|t| (t.layer, Preview::Floating(t.matrix())));
         let filtered = self.filter.map(|(layer, filter)| (layer, Preview::Filter(filter)));
         self.renderer.composite(encoder, &self.document, stroke.or(lifted).or(filtered));
@@ -3056,8 +3089,16 @@ mod tests {
         session.pointer(&sample(Phase::Down, 10.0, 24.0), PAINT, &mut ui);
         session.pointer(&sample(Phase::Move, 50.0, 24.0), PAINT, &mut ui);
         assert_eq!(session.drag_preview(), vec![vec![vec2(10.0, 24.0), vec2(50.0, 24.0)]]);
-        assert_eq!(pixel(&flat(&mut session), 5, 24), WHITE);
+        // The gradient shows as it will be while it is dragged, without
+        // being painted yet.
+        let shown = flat_with_preview(&mut session);
+        assert_eq!(pixel(&shown, 5, 24), RED);
+        assert_eq!(pixel(&shown, 60, 24), WHITE);
+        assert!(!session.modified && !session.history.can_undo());
+        session.pointer(&sample(Phase::Move, 50.0, 30.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Move, 50.0, 24.0), PAINT, &mut ui);
         session.pointer(&sample(Phase::Up, 50.0, 24.0), PAINT, &mut ui);
+        assert_eq!(flat(&mut session), shown, "what was shown is what is painted");
 
         let image = flat(&mut session);
         assert_eq!(pixel(&image, 5, 10), RED, "solid before the start, at any height");

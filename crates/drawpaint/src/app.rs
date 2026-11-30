@@ -21,6 +21,8 @@ use crate::session::{Combine, PointerContext, Session};
 
 const WORKSPACE_BACKGROUND: wgpu::Color = wgpu::Color { r: 0.16, g: 0.16, b: 0.17, a: 1.0 };
 const ZOOM_PER_WHEEL_LINE: f32 = 1.15;
+/// How much one press of Ctrl with + or - changes the zoom.
+const ZOOM_PER_KEY: f32 = 1.25;
 const ROTATION_PER_WHEEL_LINE: f32 = std::f32::consts::PI / 36.0;
 /// Pixels of touchpad scroll treated as one wheel line.
 const PIXELS_PER_WHEEL_LINE: f32 = 40.0;
@@ -172,6 +174,8 @@ impl State {
         let gpu = Gpu::new(window.clone(), event_loop.owned_display_handle())?;
 
         let egui_ctx = egui::Context::default();
+        // Ctrl with + and - zooms the canvas, not the panels around it.
+        egui_ctx.options_mut(|options| options.zoom_with_keyboard = false);
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -391,6 +395,9 @@ impl State {
             (true, false, "e") => Some(Action::Export),
             (true, false, "0") => Some(Action::FitView),
             (true, false, "1") => Some(Action::ActualSize),
+            // With or without Shift, since "+" needs it on many keyboards.
+            (true, _, "+" | "=") => Some(Action::Zoom(ZOOM_PER_KEY)),
+            (true, _, "-" | "_") => Some(Action::Zoom(1.0 / ZOOM_PER_KEY)),
             (true, false, "t") => Some(Action::BeginTransform),
             (true, false, "c") => Some(Action::Copy),
             (true, false, "x") => Some(Action::Cut),

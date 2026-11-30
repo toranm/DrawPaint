@@ -96,6 +96,15 @@ struct StyleUniform {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct GradientUniform {
+    start: [f32; 2],
+    end: [f32; 2],
+    radial: u32,
+    _padding: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct CanvasUniform {
     size: [f32; 2],
     masked: u32,
@@ -131,6 +140,8 @@ pub(crate) struct StrokeLayer {
     smudge_canvas: wgpu::Buffer,
     sampler: wgpu::Sampler,
     merge_pipeline: wgpu::RenderPipeline,
+    gradient_pipeline: wgpu::RenderPipeline,
+    gradient: wgpu::Buffer,
     style: wgpu::Buffer,
     instances: wgpu::Buffer,
     capacity: usize,
@@ -236,6 +247,13 @@ impl StrokeLayer {
                 include_str!("shaders/stroke_merge.wgsl"),
                 CANVAS_FORMAT,
             ),
+            gradient_pipeline: fullscreen_pipeline(
+                device,
+                "gradient",
+                include_str!("shaders/gradient.wgsl"),
+                COVERAGE_FORMAT,
+            ),
+            gradient: uniform_buffer(device, "gradient", size_of::<GradientUniform>() as u64),
             style: uniform_buffer(device, "stroke style", size_of::<StyleUniform>() as u64),
             instances: Self::instance_buffer(device, Self::INITIAL_CAPACITY),
             capacity: Self::INITIAL_CAPACITY,
@@ -350,6 +368,37 @@ impl StrokeLayer {
         self.pending.clear();
         self.last_center.clear();
         self.fresh = true;
+    }
+
+    /// Replaces whatever the stroke held with a gradient that is full at
+    /// `start` and fades to nothing at `end`, so it is shown and committed
+    /// like a stroke.
+    pub fn gradient(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        start: [f32; 2],
+        end: [f32; 2],
+        radial: bool,
+    ) {
+        self.begin();
+        let uniform = GradientUniform { start, end, radial: radial.into(), _padding: [0; 3] };
+        queue.write_buffer(&self.gradient, 0, bytemuck::bytes_of(&uniform));
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gradient"),
+            layout: &self.gradient_pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: self.gradient.as_entire_binding() }],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = color_pass(&mut encoder, "gradient", &self.coverage, wgpu::LoadOp::Load);
+            pass.set_pipeline(&self.gradient_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit([encoder.finish()]);
+        // The coverage is in place: the next render must not clear it.
+        self.fresh = false;
     }
 
     pub fn queue(&mut self, track: usize, dabs: &[Dab]) {
