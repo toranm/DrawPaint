@@ -39,6 +39,11 @@ Marca cada casilla al probarla. Si algo falla, basta con decir qué punto es y q
 - [ ] **Ctrl + `+` y Ctrl + `−`** amplían el lienzo y no los paneles.
 - [ ] **Degradado** (herramienta): se ve mientras se arrastra y queda igual al soltar.
 
+## Fase 4
+
+- [ ] **PSD**: exportar un dibujo con varias capas, una carpeta y algún modo de fusión, y abrirlo en Photoshop, Clip Studio o Krita: comprobar capas, nombres (con tildes), carpetas, opacidad y que se ve igual. Y al revés: abrir en DrawPaint un PSD hecho en otro programa.
+- [ ] **ORA**: lo mismo con Krita o MyPaint.
+
 ## Con cuidado
 
 - [ ] **Lienzo de más de 8192 px**: no se ha probado en ningún equipo real. Empieza con una o dos capas y vigila la memoria de vídeo; a 16384 × 16384 cada capa ocupa 1 GB.

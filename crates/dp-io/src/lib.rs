@@ -2,12 +2,17 @@
 
 mod document;
 mod image_file;
+mod interchange;
+mod ora;
+mod psd;
 pub mod timelapse;
 
 pub use document::{
     load_document, read_thumbnail, save_document, LoadedDocument, Thumbnail, DOCUMENT_EXTENSION,
 };
 pub use image_file::{export_image, import_gray, import_image, write_png, GrayUse, ImportedImage};
+pub use ora::{export_ora, import_ora, ORA_EXTENSION};
+pub use psd::{export_psd, import_psd, PSD_EXTENSION};
 
 #[derive(Debug, thiserror::Error)]
 pub enum IoError {

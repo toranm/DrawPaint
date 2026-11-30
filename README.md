@@ -21,7 +21,7 @@ App de dibujo y pintura digital open source, escrita en Rust, para Windows y Lin
 - **Transformación**: mover, escalar, rotar y voltear el contenido de la capa o de la selección.
 - **Copiar, cortar y pegar** dentro de la app; lo pegado llega como capa nueva lista para colocar.
 - **Deshacer y rehacer** de todo lo anterior, limitado por memoria y no por número de pasos.
-- **Archivos**: formato propio `.dpaint` (conserva las capas), abrir PNG y JPEG, exportar a PNG y JPEG.
+- **Archivos**: formato propio `.dpaint` (conserva las capas); abrir PNG y JPEG y exportar a ellos; abrir y exportar **PSD** (Photoshop) y **ORA** (OpenRaster, el de Krita y MyPaint) con sus capas, carpetas y modos de fusión.
 - **Timelapse**: graba el proceso mientras dibujas, se guarda con el documento y se exporta a GIF o a fotogramas sueltos.
 - **Gestos táctiles**: dos dedos para mover, ampliar y rotar; toque con dos dedos para deshacer y con tres para rehacer. Sin probar todavía en una pantalla táctil real.
 - **Copias de recuperación** automáticas: si la app se cierra de forma inesperada, al volver a abrirla ofrece recuperar el trabajo.

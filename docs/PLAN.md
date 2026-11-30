@@ -330,9 +330,14 @@ Los tests de render exigen un adaptador gráfico en CI (`DP_REQUIRE_GPU=1`): WAR
 
 - Interfaz: barra de comandos y columna de herramientas con iconos (fuente Phosphor, MIT), círculo cromático, navegador, página de inicio con galería y diálogo de lienzo nuevo con tamaños estándar, color de papel y vista previa. Ctrl + `+`/`−` amplía el lienzo. **Sin probar en Windows.**
 
-Siguiente: fase 4 (PSD y ORA, texto, perspectiva y malla, máscaras de capa, i18n, atajos y preferencias).
+**Fase 4 (v0.4) — en curso.**
+
+- Hecho: abrir y exportar PSD (RGB de 8 bits; capas, carpetas, modos de fusión, opacidad, visibilidad, recorte y bloqueo de alfa; lee capas sin comprimir, RLE y ZIP) y ORA (capas, carpetas, modos de fusión, opacidad y visibilidad). Un PSD escrito por DrawPaint lo abre ImageMagick, y uno escrito por ImageMagick lo abre DrawPaint. **Sin probar con Photoshop, Krita ni Clip Studio.**
+- Pendiente: herramienta de texto; perspectiva, malla y licuar; máscaras de capa; cierre de huecos en el relleno; i18n, atajos reconfigurables y preferencias.
 
 Limitaciones conocidas de lo ya hecho:
+
+- **PSD y ORA**: el color del papel se exporta como una capa «Fondo» al final, así que un viaje de ida y vuelta añade una capa. No se leen ni escriben máscaras, efectos de capa, capas de ajuste ni texto editable (una capa de texto de un PSD entra como sus píxeles). No se abren PSD de 16 o 32 bits, CMYK ni PSB. ORA no guarda el recorte ni el bloqueo de alfa. Un archivo abierto de estos formatos queda «sin título»: Guardar pide un `.dpaint`, y para devolverlo a su formato se exporta. El PSD se arma entero en memoria antes de escribirlo.
 
 - **Interfaz**: los paneles son fijos (no se pueden mover, acoplar ni ocultar). La lista de pinceles sigue siendo de texto, sin miniatura del trazo. El navegador no tiene mipmaps: en lienzos muy grandes la miniatura puede verse granulada.
 

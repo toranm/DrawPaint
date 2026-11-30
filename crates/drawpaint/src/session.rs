@@ -24,6 +24,8 @@ const DEFAULT_CANVAS_SIDE: u32 = 2048;
 /// Memory the undo history may hold before dropping its oldest steps.
 const HISTORY_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 const IMAGE_EXTENSIONS: [&str; 3] = ["png", "jpg", "jpeg"];
+/// Formats of other programs that keep the layers.
+const LAYERED_EXTENSIONS: [&str; 2] = [dp_io::PSD_EXTENSION, dp_io::ORA_EXTENSION];
 /// How often a recovery copy is written while there are unsaved changes.
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(120);
 /// Shortest time between two timelapse frames. Quick strokes share a frame.
@@ -1960,9 +1962,9 @@ impl Session {
     }
 
     fn open(&mut self) -> anyhow::Result<()> {
-        let mut extensions = vec![dp_io::DOCUMENT_EXTENSION];
+        let mut extensions = vec![dp_io::DOCUMENT_EXTENSION, dp_io::PSD_EXTENSION, dp_io::ORA_EXTENSION];
         extensions.extend(IMAGE_EXTENSIONS);
-        let Some(path) = rfd::FileDialog::new().add_filter("DrawPaint e imágenes", &extensions).pick_file()
+        let Some(path) = rfd::FileDialog::new().add_filter("Dibujos e imágenes", &extensions).pick_file()
         else {
             return Ok(());
         };
@@ -1991,6 +1993,16 @@ impl Session {
                     Err(error) => tracing::warn!("could not read the saved timelapse: {error}"),
                 }
             }
+        } else if let Some(layered) = extension.as_deref().filter(|e| LAYERED_EXTENSIONS.contains(e)) {
+            let loaded = if layered == dp_io::PSD_EXTENSION {
+                dp_io::import_psd(path, max)
+            } else {
+                dp_io::import_ora(path, max)
+            }
+            .with_context(|| format!("No se pudo abrir {}", path.display()))?;
+            // Another program's file is not this one's document: saving
+            // asks for a DrawPaint file, and exporting writes it back.
+            self.set_document(loaded.document, &loaded.layers, None);
         } else {
             let image = dp_io::import_image(path, max)
                 .with_context(|| format!("No se pudo abrir {}", path.display()))?;
@@ -2044,6 +2056,8 @@ impl Session {
         let dialog = rfd::FileDialog::new()
             .add_filter("PNG", &["png"])
             .add_filter("JPEG", &["jpg", "jpeg"])
+            .add_filter("Photoshop, con capas (PSD)", &[dp_io::PSD_EXTENSION])
+            .add_filter("OpenRaster, con capas (ORA)", &[dp_io::ORA_EXTENSION])
             .set_file_name(format!("{}.png", stem.unwrap_or("Sin título")));
         let Some(path) = dialog.save_file() else { return };
         let result = self.export_to(&with_default_extension(path, "png"));
@@ -2053,8 +2067,15 @@ impl Session {
     fn export_to(&mut self, path: &Path) -> anyhow::Result<()> {
         let bounds = self.renderer.bounds();
         let flat = self.renderer.flatten(&self.document);
-        dp_io::export_image(path, bounds.width, bounds.height, &flat)
-            .with_context(|| format!("No se pudo exportar {}", path.display()))
+        let extension = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        let renderer = &mut self.renderer;
+        let layer_pixels = |id| renderer.pixels().read_rect(id, bounds);
+        match extension.as_deref() {
+            Some(dp_io::PSD_EXTENSION) => dp_io::export_psd(path, &self.document, layer_pixels, &flat),
+            Some(dp_io::ORA_EXTENSION) => dp_io::export_ora(path, &self.document, layer_pixels, &flat),
+            _ => dp_io::export_image(path, bounds.width, bounds.height, &flat),
+        }
+        .with_context(|| format!("No se pudo exportar {}", path.display()))
     }
 
     // --- Frame ------------------------------------------------------------
@@ -3541,5 +3562,52 @@ mod tests {
         // Each ruler that is on has a handle to drag.
         guides(&mut session, |guides| guides.editing = true);
         assert_eq!(session.guide_overlay(Tool::Brush).handles.len(), 5);
+    }
+    #[test]
+    fn layers_survive_export_to_psd_and_openraster() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        hard_brush(&mut ui, [1.0, 0.0, 0.0]);
+        draw_line(&mut session, &mut ui, 10.0);
+        session.apply(Action::AddFolder, CANVAS_AREA);
+        session.apply(Action::AddLayer, CANVAS_AREA);
+        hard_brush(&mut ui, [0.0, 0.0, 1.0]);
+        draw_line(&mut session, &mut ui, 30.0);
+        set_props(&mut session, |props| {
+            props.name = "Azul".to_owned();
+            props.opacity = 0.5;
+            props.blend = dp_core::BlendMode::Multiply;
+        });
+        let picture = flat(&mut session);
+        let names = layer_names(&session);
+
+        let dir = temp_dir("interchange");
+        std::fs::create_dir_all(&dir).unwrap();
+        for extension in ["psd", "ora"] {
+            let path = dir.join(format!("out.{extension}"));
+            session.export_to(&path).unwrap();
+            session.modified = false;
+            session.open_path(&path).unwrap();
+            // The same picture, from the same layers plus one for the paper.
+            assert_eq!(flat(&mut session), picture, "{extension}");
+            let mut expected = vec!["Fondo".to_owned()];
+            expected.extend(names.iter().cloned());
+            assert_eq!(layer_names(&session), expected, "{extension}");
+            assert!(session.path.is_none(), "saving must ask for a DrawPaint file");
+            // Back to the original for the next format.
+            session.set_document(Document::new(64, 48).unwrap(), &[], None);
+            hard_brush(&mut ui, [1.0, 0.0, 0.0]);
+            draw_line(&mut session, &mut ui, 10.0);
+            session.apply(Action::AddFolder, CANVAS_AREA);
+            session.apply(Action::AddLayer, CANVAS_AREA);
+            hard_brush(&mut ui, [0.0, 0.0, 1.0]);
+            draw_line(&mut session, &mut ui, 30.0);
+            set_props(&mut session, |props| {
+                props.name = "Azul".to_owned();
+                props.opacity = 0.5;
+                props.blend = dp_core::BlendMode::Multiply;
+            });
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
