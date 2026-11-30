@@ -8,12 +8,13 @@
 
 mod color;
 mod dialogs;
+mod gradient;
 mod home;
 pub mod icons;
 mod panels;
 
 use dp_brush::{BrushLibrary, BrushParams};
-use dp_core::{Document, Filter, Guides, LayerId, LayerProps, Palette, ShapeKind};
+use dp_core::{Document, Filter, Gradient, Guides, LayerId, LayerProps, Palette, ShapeKind};
 use dp_input::DeviceKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -112,6 +113,12 @@ pub struct UiState {
     pub palette_dirty: bool,
     /// Colours painted with lately, most recent first.
     pub recent_colors: Vec<[u8; 3]>,
+    /// Gradients the user saved, with their names.
+    pub gradients: Vec<(String, Gradient)>,
+    /// The saved gradients changed and have not been written to disk yet.
+    pub gradients_dirty: bool,
+    /// Name typed for the gradient about to be saved.
+    pub gradient_name: String,
     /// The reference image window is showing.
     pub reference_open: bool,
     /// Magnification of the reference image.
@@ -146,6 +153,9 @@ impl Default for UiState {
             palette: Palette::default(),
             palette_dirty: false,
             recent_colors: Vec::new(),
+            gradients: Vec::new(),
+            gradients_dirty: false,
+            gradient_name: String::new(),
             reference_open: false,
             reference_zoom: 1.0,
             flood: FloodSettings::default(),
@@ -186,6 +196,27 @@ impl UiState {
             self.recent_colors.insert(0, color);
             self.recent_colors.truncate(KEPT);
         }
+    }
+
+    /// Most gradients the user can save.
+    pub const MAX_GRADIENTS: usize = 64;
+
+    /// Saves `gradient` under `gradient_name`, in place of the user's
+    /// gradient of that name if there is one. Returns whether it was saved.
+    pub fn save_gradient(&mut self, gradient: Gradient) -> bool {
+        let name: String = self.gradient_name.trim().chars().filter(|c| !c.is_control()).take(32).collect();
+        if name.is_empty() {
+            return false;
+        }
+        let existing = self.gradients.iter().position(|(saved, _)| *saved == name);
+        match existing {
+            Some(index) => self.gradients[index].1 = gradient,
+            None if self.gradients.len() < Self::MAX_GRADIENTS => self.gradients.push((name, gradient)),
+            None => return false,
+        }
+        self.gradients_dirty = true;
+        self.gradient_name.clear();
+        true
     }
 
     /// Saves the current settings as a brush of the user's under
@@ -455,6 +486,24 @@ mod tests {
         }
         assert_eq!(state.recent_colors.len(), 12);
         assert_eq!(state.recent_colors[0], [39, 0, 0]);
+    }
+
+    #[test]
+    fn gradients_are_saved_by_name() {
+        let mut state = UiState::default();
+        assert!(!state.save_gradient(Gradient::GRAYSCALE), "a name is needed");
+        state.gradient_name = "  Mío ".to_owned();
+        assert!(state.save_gradient(Gradient::GRAYSCALE));
+        assert!(state.gradients_dirty && state.gradient_name.is_empty());
+        // The same name replaces.
+        state.gradient_name = "Mío".to_owned();
+        assert!(state.save_gradient(Gradient::PRESETS[1].1));
+        assert_eq!(state.gradients, vec![("Mío".to_owned(), Gradient::PRESETS[1].1)]);
+        for index in 0..100 {
+            state.gradient_name = format!("g{index}");
+            state.save_gradient(Gradient::GRAYSCALE);
+        }
+        assert_eq!(state.gradients.len(), UiState::MAX_GRADIENTS);
     }
 
     #[test]

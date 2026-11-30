@@ -2,27 +2,95 @@
 //! between. Used by the gradient map filter, which gives each pixel the
 //! colour the gradient has at that pixel's brightness.
 
+use serde::{Deserialize, Serialize};
+
 /// Most colour stops a gradient holds.
 pub const MAX_GRADIENT_STOPS: usize = 8;
 
 /// A colour at a position along a gradient.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GradientStop {
     /// From 0, the start (dark tones in a gradient map), to 1.
     pub position: f32,
     /// Straight sRGB.
     pub color: [u8; 3],
+    /// How this colour turns into the next one: the two inner control
+    /// points (x1, y1, x2, y2) of a curve from (0, 0) to (1, 1), where x is
+    /// how far along the way to the next colour and y how much of that
+    /// colour is mixed in.
+    #[serde(default = "linear")]
+    pub ease: [f32; 4],
+}
+
+fn linear() -> [f32; 4] {
+    GradientStop::LINEAR
+}
+
+impl GradientStop {
+    /// The two colours mix in step with the distance.
+    pub const LINEAR: [f32; 4] = [1.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0];
+    /// Slow at both ends, quick in the middle.
+    pub const SMOOTH: [f32; 4] = [0.4, 0.0, 0.6, 1.0];
+    /// Stays on this colour for long, then changes quickly.
+    pub const LATE: [f32; 4] = [0.7, 0.0, 1.0, 0.5];
+    /// Changes quickly, then stays near the next colour.
+    pub const EARLY: [f32; 4] = [0.0, 0.5, 0.3, 1.0];
+
+    pub const fn new(position: f32, color: [u8; 3]) -> Self {
+        Self { position, color, ease: Self::LINEAR }
+    }
+
+    /// How much of the next colour is mixed in at `along`, from 0 to 1, the
+    /// way to it.
+    pub fn mix(&self, along: f32) -> f32 {
+        let along = along.clamp(0.0, 1.0);
+        if self.ease == Self::LINEAR {
+            // Exactly, not to within what the search below can tell.
+            return along;
+        }
+        let [x1, y1, x2, y2] = self.ease;
+        let curve = |a: f32, b: f32, t: f32| {
+            let s = 1.0 - t;
+            3.0 * s * s * t * a + 3.0 * s * t * t * b + t * t * t
+        };
+        // x grows with t, so the t for a given x is found by halving.
+        let (mut low, mut high) = (0.0f32, 1.0f32);
+        for _ in 0..20 {
+            let middle = (low + high) * 0.5;
+            if curve(x1, x2, middle) < along {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        curve(y1, y2, (low + high) * 0.5).clamp(0.0, 1.0)
+    }
 }
 
 /// Between two and [`MAX_GRADIENT_STOPS`] stops, kept in order of position.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<GradientStop>", into = "Vec<GradientStop>")]
 pub struct Gradient {
     stops: [GradientStop; MAX_GRADIENT_STOPS],
     count: usize,
 }
 
+impl TryFrom<Vec<GradientStop>> for Gradient {
+    type Error = &'static str;
+
+    fn try_from(stops: Vec<GradientStop>) -> Result<Self, Self::Error> {
+        Self::new(&stops).ok_or("a gradient has between two and eight colours")
+    }
+}
+
+impl From<Gradient> for Vec<GradientStop> {
+    fn from(gradient: Gradient) -> Self {
+        gradient.stops().to_vec()
+    }
+}
+
 const fn stop(position: f32, color: [u8; 3]) -> GradientStop {
-    GradientStop { position, color }
+    GradientStop::new(position, color)
 }
 
 /// A gradient from literal stops, for the built-in ones. The stops must be
@@ -119,6 +187,11 @@ impl Gradient {
         let used = &mut self.stops[..self.count];
         for stop in used.iter_mut() {
             stop.position = if stop.position.is_finite() { stop.position.clamp(0.0, 1.0) } else { 0.0 };
+            if stop.ease.iter().all(|value| value.is_finite()) {
+                stop.ease = stop.ease.map(|value| value.clamp(0.0, 1.0));
+            } else {
+                stop.ease = GradientStop::LINEAR;
+            }
         }
         used.sort_by(|a, b| a.position.total_cmp(&b.position));
         let last = self.stops[self.count - 1];
@@ -132,7 +205,6 @@ impl Gradient {
         if index >= self.count {
             return index;
         }
-        // Marked by an impossible position so it can be found again.
         self.stops[index] = stop;
         let target = stop.position.clamp(0.0, 1.0);
         *self = self.sanitized();
@@ -155,7 +227,7 @@ impl Gradient {
             })
             .unwrap_or(1);
         let position = (stops[widest].position + stops[widest - 1].position) * 0.5;
-        let added = GradientStop { position, color: self.color_at(position) };
+        let added = GradientStop::new(position, self.color_at(position));
         self.stops.copy_within(widest..self.count, widest + 1);
         self.stops[widest] = added;
         self.count += 1;
@@ -186,7 +258,8 @@ impl Gradient {
             Some(index) => {
                 let (from, to) = (stops[index - 1], stops[index]);
                 let span = to.position - from.position;
-                let mix = if span > f32::EPSILON { (position - from.position) / span } else { 1.0 };
+                let along = if span > f32::EPSILON { (position - from.position) / span } else { 1.0 };
+                let mix = from.mix(along);
                 std::array::from_fn(|channel| {
                     let (a, b) = (f32::from(from.color[channel]), f32::from(to.color[channel]));
                     (a + (b - a) * mix).round() as u8
@@ -211,7 +284,7 @@ mod tests {
     use super::*;
 
     fn stop_at(position: f32, value: u8) -> GradientStop {
-        GradientStop { position, color: [value; 3] }
+        GradientStop::new(position, [value; 3])
     }
 
     #[test]
@@ -235,9 +308,9 @@ mod tests {
     fn stops_are_added_moved_and_removed() {
         let mut gradient = Gradient::GRAYSCALE;
         assert_eq!(gradient.add_stop(), Some(1));
-        assert_eq!(gradient.stops()[1], GradientStop { position: 0.5, color: [128; 3] });
+        assert_eq!(gradient.stops()[1], GradientStop::new(0.5, [128; 3]));
         // Moving a stop past another keeps the order and says where it went.
-        let moved = gradient.set_stop(0, GradientStop { position: 0.8, color: [9, 9, 9] });
+        let moved = gradient.set_stop(0, GradientStop::new(0.8, [9, 9, 9]));
         assert_eq!(moved, 1);
         assert_eq!(gradient.stops()[1].color, [9, 9, 9]);
         assert!(gradient.stops().windows(2).all(|pair| pair[0].position <= pair[1].position));
@@ -252,6 +325,32 @@ mod tests {
         rebuilt.add_stop();
         rebuilt.remove_stop(1);
         assert_eq!(rebuilt, Gradient::GRAYSCALE);
+    }
+
+    #[test]
+    fn the_mixing_curve_bends_the_blend() {
+        let linear = GradientStop::new(0.0, [0; 3]);
+        for along in [0.0, 0.25, 0.5, 0.9, 1.0] {
+            assert!((linear.mix(along) - along).abs() < 2e-3, "{along}");
+        }
+        let smooth = GradientStop { ease: GradientStop::SMOOTH, ..linear };
+        assert!(smooth.mix(0.2) < 0.12 && smooth.mix(0.8) > 0.88);
+        assert!((smooth.mix(0.5) - 0.5).abs() < 2e-3);
+        let late = GradientStop { ease: GradientStop::LATE, ..linear };
+        let early = GradientStop { ease: GradientStop::EARLY, ..linear };
+        assert!(late.mix(0.5) < 0.25 && early.mix(0.5) > 0.75);
+        // Whatever the curve, a segment starts and ends on its colours.
+        for curve in [smooth, late, early] {
+            assert!(curve.mix(0.0) < 1e-3 && curve.mix(1.0) > 0.999);
+            assert!((0..=20).map(|step| curve.mix(step as f32 / 20.0)).is_sorted());
+        }
+
+        let mut gradient = Gradient::GRAYSCALE;
+        gradient.set_stop(0, late);
+        assert!(gradient.color_at(0.5)[0] < 64);
+        // A curve with nonsense in it falls back to a straight mix.
+        gradient.set_stop(0, GradientStop { ease: [f32::NAN, 2.0, -1.0, 0.5], ..linear });
+        assert_eq!(gradient.stops()[0].ease, GradientStop::LINEAR);
     }
 
     #[test]

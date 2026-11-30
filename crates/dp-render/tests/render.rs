@@ -960,7 +960,7 @@ fn gradient_map_recolours_by_brightness() {
         }
     }
     renderer.pixels().write_rect(layer, full(), &pixels);
-    let stop = |position, color| GradientStop { position, color };
+    let stop = GradientStop::new;
     let gradient =
         Gradient::new(&[stop(0.0, [0, 0, 100]), stop(0.5, [200, 0, 0]), stop(1.0, [255, 255, 0])]).unwrap();
     renderer.commit_filter(layer, Filter::GradientMap(gradient));

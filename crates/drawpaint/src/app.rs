@@ -112,6 +112,38 @@ impl Reference {
     }
 }
 
+/// A gradient the user saved, as it is kept on disk.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedGradient {
+    name: String,
+    gradient: dp_core::Gradient,
+}
+
+fn gradients_json(gradients: &[(String, dp_core::Gradient)]) -> String {
+    let saved: Vec<SavedGradient> = gradients
+        .iter()
+        .map(|(name, gradient)| SavedGradient { name: name.clone(), gradient: *gradient })
+        .collect();
+    serde_json::to_string_pretty(&saved).expect("gradients serialize to JSON")
+}
+
+/// The gradients saved by an earlier run. A missing or damaged file gives
+/// none: they are a convenience, not work that could be lost.
+fn load_gradients(file: &std::path::Path) -> Vec<(String, dp_core::Gradient)> {
+    let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
+    match serde_json::from_str::<Vec<SavedGradient>>(&text) {
+        Ok(saved) => saved
+            .into_iter()
+            .take(UiState::MAX_GRADIENTS)
+            .map(|saved| (saved.name.chars().filter(|c| !c.is_control()).take(32).collect(), saved.gradient))
+            .collect(),
+        Err(error) => {
+            tracing::warn!("could not read the saved gradients: {error}");
+            Vec::new()
+        }
+    }
+}
+
 fn read_palette(path: &std::path::Path) -> anyhow::Result<dp_core::Palette> {
     use anyhow::Context as _;
     let size = std::fs::metadata(path).with_context(|| format!("read {}", path.display()))?.len();
@@ -145,6 +177,8 @@ struct State {
     brushes_file: Option<std::path::PathBuf>,
     /// Where the user's palette is kept between runs.
     palette_file: Option<std::path::PathBuf>,
+    /// Where the user's gradients are kept between runs.
+    gradients_file: Option<std::path::PathBuf>,
     reference: Option<Reference>,
     /// The flattened picture as textures egui can draw, for the navigator,
     /// with the document they belong to.
@@ -206,6 +240,10 @@ impl State {
         if let Some(file) = &brushes_file {
             crate::brushes::load(&mut ui.library, file);
         }
+        let gradients_file = crate::autosave::data_dir().map(|dir| dir.join("gradients.json"));
+        if let Some(file) = &gradients_file {
+            ui.gradients = load_gradients(file);
+        }
         let palette_file = crate::autosave::data_dir().map(|dir| dir.join("palette.gpl"));
         let saved_palette = palette_file.as_ref().and_then(|file| std::fs::read_to_string(file).ok());
         if let Some(palette) = saved_palette.and_then(|text| dp_core::Palette::from_gpl(&text)) {
@@ -230,6 +268,7 @@ impl State {
             ui,
             brushes_file,
             palette_file,
+            gradients_file,
             reference: None,
             navigator: None,
             gallery: Vec::new(),
@@ -516,6 +555,16 @@ impl State {
         self.session.report_outcome(written);
     }
 
+    /// Writes the saved gradients to disk when they have changed.
+    fn store_gradients(&mut self) {
+        if !std::mem::take(&mut self.ui.gradients_dirty) {
+            return;
+        }
+        let Some(file) = &self.gradients_file else { return };
+        let stored = crate::brushes::write_atomically(file, &gradients_json(&self.ui.gradients));
+        self.session.report_outcome(stored);
+    }
+
     /// Writes the palette to disk when it has changed.
     fn store_palette(&mut self) {
         if !std::mem::take(&mut self.ui.palette_dirty) {
@@ -754,6 +803,7 @@ impl State {
         }
         self.store_brushes();
         self.store_palette();
+        self.store_gradients();
         self.session.fit_if_pending(self.canvas_rect);
         let title = self.session.window_title();
         if title != self.title {
@@ -841,5 +891,34 @@ impl State {
             delay = delay.min(Duration::from_millis(250));
         }
         self.repaint_at = Instant::now().checked_add(delay);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_gradients_survive_a_restart_and_bad_files_are_ignored() {
+        let dir = std::env::temp_dir().join(format!("drawpaint-gradients-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("gradients.json");
+        assert!(load_gradients(&file).is_empty(), "no file yet");
+
+        let mut curved = dp_core::Gradient::PRESETS[1].1;
+        let bent = dp_core::GradientStop { ease: dp_core::GradientStop::SMOOTH, ..curved.stops()[0] };
+        curved.set_stop(0, bent);
+        let gradients = vec![("Mío".to_owned(), curved), ("Gris".to_owned(), dp_core::Gradient::GRAYSCALE)];
+        std::fs::write(&file, gradients_json(&gradients)).unwrap();
+        assert_eq!(load_gradients(&file), gradients);
+
+        // Written by hand without the curve, or with too few colours.
+        let plain =
+            r#"[{"name":"a","gradient":[{"position":0,"color":[0,0,0]},{"position":1,"color":[9,9,9]}]}]"#;
+        std::fs::write(&file, plain).unwrap();
+        assert_eq!(load_gradients(&file)[0].1.stops()[0].ease, dp_core::GradientStop::LINEAR);
+        std::fs::write(&file, r#"[{"name":"a","gradient":[{"position":0,"color":[0,0,0]}]}]"#).unwrap();
+        assert!(load_gradients(&file).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
