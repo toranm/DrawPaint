@@ -315,7 +315,7 @@ Los tests de render exigen un adaptador gráfico en CI (`DP_REQUIRE_GPU=1`): WAR
 - Copias de recuperación cada 2 minutos y recuperación al arrancar tras un cierre inesperado.
 - Galería de inicio (*) con los dibujos recientes y sus miniaturas.
 - Caché de composición: lo que hay debajo de la capa en la que se trabaja se compone una vez por trazo.
-- Formato `.dpaint` versión 3 (carpetas y miniatura); las versiones 1 y 2 se siguen abriendo.
+- Formato `.dpaint` versión 3 (carpetas y miniatura), hoy versión 4 (máscaras); las versiones anteriores se siguen abriendo.
 - Icono de la aplicación. Workflow de release con firma mediante SignPath preparado y **sin estrenar**: ver [SIGNING.md](SIGNING.md).
 
 **Fase 3 (v0.3) — implementada, pendiente de prueba con tableta.**
@@ -334,9 +334,12 @@ Los tests de render exigen un adaptador gráfico en CI (`DP_REQUIRE_GPU=1`): WAR
 
 - Hecho: abrir y exportar PSD (RGB de 8 bits; capas, carpetas, modos de fusión, opacidad, visibilidad, recorte y bloqueo de alfa; lee capas sin comprimir, RLE y ZIP) y ORA (capas, carpetas, modos de fusión, opacidad y visibilidad). Un PSD escrito por DrawPaint lo abre ImageMagick, y uno escrito por ImageMagick lo abre DrawPaint. **Sin probar con Photoshop, Krita ni Clip Studio.**
 - Hecho: cierre de huecos en el cubo y la varita (aberturas de hasta 40 px).
-- Pendiente: herramienta de texto; perspectiva, malla y licuar; máscaras de capa; i18n, atajos reconfigurables y preferencias.
+- Hecho: máscaras de capa, en capas y en carpetas: se crean enteras o a partir de la selección, se editan con cualquier herramienta (el pincel muestra, el borrador oculta), se activan y desactivan, se aplican o se quitan, y se guardan en el `.dpaint` (formato versión 4).
+- Pendiente: herramienta de texto; perspectiva, malla y licuar; i18n, atajos reconfigurables y preferencias.
 
 Limitaciones conocidas de lo ya hecho:
+
+- **Máscaras de capa**: mientras se edita la máscara no se ve la máscara sola en gris, solo su efecto sobre la capa. El cubo sobre una máscara solo muestra (para ocultar una zona: selección y Supr). No se enlazan ni desenlazan de la capa: una transformación mueve la capa o la máscara, la que se esté editando. No se puede fusionar hacia abajo sobre una capa con máscara. PSD y ORA reciben cada capa ya recortada por su máscara, no la máscara.
 
 - **PSD y ORA**: el color del papel se exporta como una capa «Fondo» al final, así que un viaje de ida y vuelta añade una capa. No se leen ni escriben máscaras, efectos de capa, capas de ajuste ni texto editable (una capa de texto de un PSD entra como sus píxeles). No se abren PSD de 16 o 32 bits, CMYK ni PSB. ORA no guarda el recorte ni el bloqueo de alfa. Un archivo abierto de estos formatos queda «sin título»: Guardar pide un `.dpaint`, y para devolverlo a su formato se exporta. El PSD se arma entero en memoria antes de escribirlo.
 

@@ -14,7 +14,7 @@ App de dibujo y pintura digital open source, escrita en Rust, para Windows y Lin
 - **Interfaz con iconos**: barra de comandos, columna de herramientas, círculo cromático con cuadrado de saturación y brillo, y **navegador** con la vista general del dibujo.
 - **Página de inicio** con la galería de dibujos recientes y un botón + para empezar uno nuevo eligiendo tamaño estándar y color del papel.
 - **Paleta de colores** propia (compatible con las paletas `.gpl` de GIMP), colores recientes y **ventana de referencia** para tener una imagen a la vista y tomar colores de ella.
-- **Capas**: crear, duplicar, borrar, fusionar, reordenar, ocultar, renombrar, opacidad, 17 modos de fusión, recorte a la capa inferior y bloqueo de alfa. **Carpetas** para agruparlas, con su propia opacidad y modo de fusión.
+- **Capas**: crear, duplicar, borrar, fusionar, reordenar, ocultar, renombrar, opacidad, 17 modos de fusión, recorte a la capa inferior, bloqueo de alfa y **máscaras** para ocultar partes sin borrarlas. **Carpetas** para agruparlas, con su propia opacidad y modo de fusión.
 - **Degradado** lineal o radial, que se ve mientras se arrastra.
 - **Cubo de relleno** con tolerancia, referencia a todas las capas o solo a la activa, expansión bajo el borde de las líneas y cierre de huecos entre líneas que no llegan a tocarse.
 - **Selección**: rectángulo, lazo y varita mágica; añadir, quitar, invertir. Pinceles, cubo y borrado respetan la selección.

@@ -75,6 +75,12 @@ pub enum Edit {
         id: LayerId,
         props: LayerProps,
     },
+    /// Gives a layer the mask in the snapshot (the whole canvas), or takes
+    /// its mask away.
+    SetMask {
+        id: LayerId,
+        mask: Option<Snapshot>,
+    },
     /// Replaces the selection; `None` deselects.
     SetSelection(Option<Arc<Mask>>),
     /// Several edits undone and redone as one step, applied in order.
@@ -87,8 +93,11 @@ impl Edit {
     pub fn apply(self, doc: &mut Document, store: &mut dyn PixelStore) -> Option<Edit> {
         match self {
             Edit::Pixels { layer, snapshot } => {
-                // Folders have no pixels of their own.
-                doc.layer(layer).filter(|layer| !layer.is_folder())?;
+                // Folders have no pixels of their own, though they may
+                // have a mask, which does.
+                let owner = doc.layer(layer.owner())?;
+                let has_pixels = if layer.is_mask() { owner.has_mask } else { !owner.is_folder() };
+                has_pixels.then_some(())?;
                 let rect = snapshot.rect();
                 let current = Snapshot::new(rect, &store.read_rect(layer, rect));
                 store.write_rect(layer, rect, &snapshot.pixels());
@@ -121,11 +130,17 @@ impl Edit {
                     let full = Rect::from_size(doc.width(), doc.height());
                     Some(Snapshot::new(full, &store.read_rect(id, full)))
                 };
+                // The mask goes with the layer and comes back with it.
+                let mask = take_mask(doc, store, id);
                 let (index, layer) = doc.remove(id)?;
                 if pixels.is_some() {
                     store.delete_layer(id);
                 }
-                Some(Edit::InsertLayer { index, layer, pixels })
+                let insert = Edit::InsertLayer { index, layer, pixels };
+                Some(match mask {
+                    Some(mask) => Edit::Group(vec![insert, Edit::SetMask { id, mask: Some(mask) }]),
+                    None => insert,
+                })
             }
             Edit::MoveLayer { id, to, parent } => {
                 let (from, old_parent) = doc.move_layer(id, to, parent)?;
@@ -135,6 +150,20 @@ impl Edit {
                 let current = doc.props_mut(id)?;
                 let previous = std::mem::replace(current, props);
                 Some(Edit::SetProps { id, props: previous })
+            }
+            Edit::SetMask { id, mask } => {
+                doc.layer(id)?;
+                let full = Rect::from_size(doc.width(), doc.height());
+                if mask.as_ref().is_some_and(|snapshot| snapshot.rect() != full) {
+                    return None;
+                }
+                let previous = take_mask(doc, store, id);
+                if let Some(snapshot) = mask {
+                    store.create_layer(id.mask());
+                    store.write_rect(id.mask(), full, &snapshot.pixels());
+                    doc.set_has_mask(id, true);
+                }
+                Some(Edit::SetMask { id, mask: previous })
             }
             Edit::SetSelection(selection) => {
                 if selection.as_ref().is_some_and(|mask| mask.size() != (doc.width(), doc.height())) {
@@ -158,11 +187,24 @@ impl Edit {
         match self {
             Edit::Pixels { snapshot, .. } => snapshot.bytes(),
             Edit::InsertLayer { pixels, .. } => pixels.as_ref().map_or(0, Snapshot::bytes),
+            Edit::SetMask { mask, .. } => mask.as_ref().map_or(0, Snapshot::bytes),
             Edit::SetSelection(selection) => selection.as_ref().map_or(0, |mask| mask.as_bytes().len()),
             Edit::Group(edits) => edits.iter().map(Edit::bytes).sum(),
             Edit::RemoveLayer { .. } | Edit::MoveLayer { .. } | Edit::SetProps { .. } => 0,
         }
     }
+}
+
+/// Removes the mask of `id`, if it has one, and returns what it held.
+fn take_mask(doc: &mut Document, store: &mut dyn PixelStore, id: LayerId) -> Option<Snapshot> {
+    if !doc.layer(id)?.has_mask {
+        return None;
+    }
+    let full = Rect::from_size(doc.width(), doc.height());
+    let snapshot = Snapshot::new(full, &store.read_rect(id.mask(), full));
+    store.delete_layer(id.mask());
+    doc.set_has_mask(id, false);
+    Some(snapshot)
 }
 
 /// Linear undo/redo history bounded by memory rather than step count.

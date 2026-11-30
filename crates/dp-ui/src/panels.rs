@@ -999,6 +999,37 @@ pub(crate) fn layer_panel(ui: &mut egui::Ui, frame: &Frame<'_>, actions: &mut Ve
                 .on_hover_text("La capa solo se ve donde la capa de debajo tiene pintura.")
                 .changed();
         });
+        // The layer's mask: white paint on it shows the layer, erasing hides.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if active.has_mask {
+                let mut editing = frame.editing_mask;
+                if ui
+                    .toggle_value(&mut editing, "Editar máscara")
+                    .on_hover_text("Las herramientas actúan sobre la máscara: el pincel muestra y el borrador oculta.")
+                    .changed()
+                {
+                    actions.push(Action::EditMask(editing));
+                }
+                finished |= ui
+                    .checkbox(&mut props.mask_enabled, "Activa")
+                    .on_hover_text("Desactivada, la capa se ve entera sin perder la máscara.")
+                    .changed();
+                let apply_hint = "Borra de la capa lo que la máscara oculta y quita la máscara.";
+                if ui.add_enabled(!is_folder, Button::new("Aplicar")).on_hover_text(apply_hint).clicked() {
+                    actions.push(Action::ApplyMask(active.id));
+                }
+                if ui.button("Quitar").on_hover_text("Quita la máscara; la capa vuelve a verse entera.").clicked() {
+                    actions.push(Action::DeleteMask(active.id));
+                }
+            } else if ui
+                .button("Añadir máscara")
+                .on_hover_text("Oculta partes de la capa sin borrarlas. Con una selección, muestra solo lo seleccionado.")
+                .clicked()
+            {
+                actions.push(Action::AddMask(active.id));
+            }
+        });
         let name = ui.add(egui::TextEdit::singleline(&mut props.name).hint_text("Nombre"));
         finished |= name.lost_focus();
         if props != active.props || finished {
@@ -1031,7 +1062,12 @@ pub(crate) fn layer_panel(ui: &mut egui::Ui, frame: &Frame<'_>, actions: &mut Ve
                     } else {
                         String::new()
                     };
-                    let label = format!("{marker}{}{lock}", layer.props.name);
+                    let mask = match (layer.has_mask, layer.props.mask_enabled) {
+                        (true, true) => " [máscara]",
+                        (true, false) => " [máscara off]",
+                        (false, _) => "",
+                    };
+                    let label = format!("{marker}{}{lock}{mask}", layer.props.name);
                     let selected = layer.id == active.id;
                     if ui.selectable_label(selected, label).clicked() && !selected {
                         actions.push(Action::SelectLayer(layer.id));

@@ -125,6 +125,7 @@ pub(crate) fn build(width: u32, height: u32, mut items: Vec<Item>) -> Result<Loa
             props: item.props.clone(),
             kind: if item.pixels.is_some() { LayerKind::Raster } else { LayerKind::Folder },
             parent: item.parent.map(LayerId),
+            has_mask: false,
         })
         .collect();
     let active = layers.iter().rev().find(|layer| !layer.is_folder()).map(|layer| layer.id);

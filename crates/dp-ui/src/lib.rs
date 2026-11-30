@@ -312,6 +312,9 @@ pub struct Frame<'a> {
     pub max_canvas_side: u32,
     pub pointer: PointerInfo,
     pub guides: Guides,
+    /// The tools act on the mask of the active layer instead of on its
+    /// paint.
+    pub editing_mask: bool,
     /// Layer content is lifted and being moved, scaled or rotated.
     pub transforming: bool,
     /// The filter being adjusted on the active layer, shown but not yet
@@ -372,6 +375,15 @@ pub enum Action {
     /// Moves a layer out of its folder, to just above it.
     MoveOutOfFolder(LayerId),
     DuplicateLayer(LayerId),
+    /// Gives a layer a mask: showing only the selection if there is one,
+    /// everything otherwise.
+    AddMask(LayerId),
+    /// Takes a layer's mask away, leaving the layer whole.
+    DeleteMask(LayerId),
+    /// Erases from a layer what its mask hides, and takes the mask away.
+    ApplyMask(LayerId),
+    /// Makes the tools act on the active layer's mask, or back on its paint.
+    EditMask(bool),
     DeleteLayer(LayerId),
     /// Merges a layer into the one below it.
     MergeDown(LayerId),

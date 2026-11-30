@@ -250,6 +250,8 @@ pub struct Session {
     guides: Guides,
     guide_drag: Option<GuideHandle>,
     transform: Option<Transform>,
+    /// The tools act on the mask of the active layer, if it has one.
+    mask_target: bool,
     /// The filter being adjusted, and the layer it will be applied to.
     filter: Option<(LayerId, Filter)>,
     clipboard: Option<Clipboard>,
@@ -308,6 +310,7 @@ impl Session {
             guides,
             guide_drag: None,
             transform: None,
+            mask_target: false,
             filter: None,
             clipboard: None,
             dab_scratch: Vec::new(),
@@ -694,8 +697,7 @@ impl Session {
     fn snapshot(&mut self) -> autosave::Snapshot {
         let merged = self.renderer.flatten(&self.document);
         let bounds = self.renderer.bounds();
-        let pixel_layers = self.document.layers().iter().filter(|layer| !layer.is_folder());
-        let ids: Vec<LayerId> = pixel_layers.map(|layer| layer.id).collect();
+        let ids = self.document.pixel_ids();
         let layers = ids.into_iter().map(|id| (id, self.renderer.pixels().read_rect(id, bounds))).collect();
         autosave::Snapshot { document: self.document.clone(), layers, merged, original: self.path.clone() }
     }
@@ -749,6 +751,7 @@ impl Session {
             max_canvas_side,
             pointer,
             guides: self.guides,
+            editing_mask: self.editing_mask(),
             transforming: self.transform.is_some(),
             filter: self.filter.map(|(_, filter)| filter),
             can_paste: self.clipboard.is_some(),
@@ -884,9 +887,34 @@ impl Session {
         self.composite_dirty = true;
     }
 
+    /// Whether the tools are acting on the mask of the active layer.
+    fn editing_mask(&self) -> bool {
+        self.mask_target && self.document.active_layer().has_mask
+    }
+
+    /// The id of the pixels the tools act on: the active layer's own, or
+    /// its mask's.
+    fn target_id(&self) -> LayerId {
+        let active = self.document.active();
+        if self.editing_mask() {
+            active.mask()
+        } else {
+            active
+        }
+    }
+
     /// The active layer if it can be painted on; otherwise explains why not.
+    /// While its mask is being edited, what comes back stands for the mask:
+    /// it has the mask's id, and nothing locks its transparency, which is
+    /// all a mask is.
     fn paintable_layer(&mut self) -> Option<Layer> {
         let layer = self.document.active_layer();
+        if self.editing_mask() {
+            let mut mask = layer.clone();
+            mask.id = layer.id.mask();
+            mask.props.alpha_lock = false;
+            return Some(mask);
+        }
         let problem = if layer.is_folder() {
             "Hay una carpeta seleccionada. Elige una capa para pintar en ella."
         } else if !self.document.is_shown(layer.id) {
@@ -1363,7 +1391,8 @@ impl Session {
             self.refresh_composite();
             self.renderer.read_composite(bounds)
         } else {
-            self.renderer.pixels().read_rect(self.document.active(), bounds)
+            let target = self.target_id();
+            self.renderer.pixels().read_rect(target, bounds)
         };
         let (width, height) = (bounds.width, bounds.height);
         Mask::flood_closing_gaps(&reference, width, height, seed, settings.tolerance, settings.close_gaps)
@@ -1519,7 +1548,8 @@ impl Session {
     /// Returns false, leaving the clipboard alone, if there is nothing there.
     fn copy_selected(&mut self) -> bool {
         let bounds = self.renderer.bounds();
-        let mut pixels = self.renderer.pixels().read_rect(self.document.active(), bounds);
+        let target = self.target_id();
+        let mut pixels = self.renderer.pixels().read_rect(target, bounds);
         if let Some(selection) = self.document.selection() {
             selection.retain(bounds, &mut pixels);
         }
@@ -1596,9 +1626,82 @@ impl Session {
         let mut copy = self.document.new_layer();
         copy.props = dp_core::LayerProps { name: format!("{} copia", original.props.name), ..original.props };
         copy.parent = original.parent;
-        let edit =
-            Edit::InsertLayer { index: index + 1, layer: copy, pixels: Some(Snapshot::new(bounds, &pixels)) };
-        self.history.perform(edit, &mut self.document, self.renderer.pixels())
+        let copy_id = copy.id;
+        let mut edits = vec![Edit::InsertLayer {
+            index: index + 1,
+            layer: copy,
+            pixels: Some(Snapshot::new(bounds, &pixels)),
+        }];
+        if original.has_mask {
+            let mask = self.renderer.pixels().read_rect(id.mask(), bounds);
+            edits.push(Edit::SetMask { id: copy_id, mask: Some(Snapshot::new(bounds, &mask)) });
+        }
+        self.history.perform(Edit::Group(edits), &mut self.document, self.renderer.pixels())
+    }
+
+    // --- Layer masks --------------------------------------------------------
+
+    /// Gives `id` a mask that shows the selection, or everything if nothing
+    /// is selected, and turns the tools to it.
+    fn add_mask(&mut self, id: LayerId) -> bool {
+        if self.document.layer(id).is_none_or(|layer| layer.has_mask) {
+            return false;
+        }
+        let bounds = self.renderer.bounds();
+        // A mask is kept like a layer: white paint where it shows.
+        let pixels: Vec<u8> = match self.document.selection() {
+            Some(selection) => selection.as_bytes().iter().flat_map(|value| [*value; 4]).collect(),
+            None => vec![255; bounds.byte_len()],
+        };
+        let edit = Edit::SetMask { id, mask: Some(Snapshot::new(bounds, &pixels)) };
+        let added = self.history.perform(edit, &mut self.document, self.renderer.pixels());
+        if added {
+            self.document.set_active(id);
+            self.mask_target = true;
+        }
+        added
+    }
+
+    fn delete_mask(&mut self, id: LayerId) -> bool {
+        if !self.document.layer(id).is_some_and(|layer| layer.has_mask) {
+            return false;
+        }
+        self.history.perform(Edit::SetMask { id, mask: None }, &mut self.document, self.renderer.pixels())
+    }
+
+    /// Erases from `id` what its mask hides and removes the mask, as one
+    /// undo step. A folder's mask cannot be applied: it has no pixels.
+    fn apply_mask(&mut self, id: LayerId) -> bool {
+        let Some(layer) = self.document.layer(id).filter(|layer| layer.has_mask) else { return false };
+        if layer.is_folder() {
+            self.error =
+                Some("La máscara de una carpeta no se puede aplicar: la carpeta no tiene píxeles.".into());
+            return false;
+        }
+        let bounds = self.renderer.bounds();
+        let masked = self.masked_pixels(id);
+        let edits = vec![
+            Edit::Pixels { layer: id, snapshot: Snapshot::new(bounds, &masked) },
+            Edit::SetMask { id, mask: None },
+        ];
+        self.history.perform(Edit::Group(edits), &mut self.document, self.renderer.pixels())
+    }
+
+    /// The pixels of layer `id` as they show: with what its mask hides, if
+    /// it has one that is on, erased.
+    fn masked_pixels(&mut self, id: LayerId) -> Vec<u8> {
+        let bounds = self.renderer.bounds();
+        let mut pixels = self.renderer.pixels().read_rect(id, bounds);
+        if self.document.layer(id).is_some_and(Layer::is_masked) {
+            let mask = self.renderer.pixels().read_rect(id.mask(), bounds);
+            for (pixel, mask) in pixels.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+                let shown = u32::from(mask[3]);
+                for channel in pixel {
+                    *channel = ((u32::from(*channel) * shown + 127) / 255) as u8;
+                }
+            }
+        }
+        pixels
     }
 
     /// Merges a layer into the layer directly below it in the same folder,
@@ -1608,6 +1711,12 @@ impl Session {
         let above = self.document.layers()[index].clone();
         let below = &self.document.layers()[index - 1];
         if above.is_folder() || below.is_folder() || below.parent != above.parent {
+            return false;
+        }
+        if below.has_mask {
+            // What is merged in would fall under the lower layer's mask.
+            self.error =
+                Some("La capa de debajo tiene máscara. Aplícala o quítala antes de fusionar.".to_owned());
             return false;
         }
         let below = below.id;
@@ -1752,6 +1861,13 @@ impl Session {
                 redone
             }
             Action::DuplicateLayer(id) => self.duplicate_layer(id),
+            Action::AddMask(id) => self.add_mask(id),
+            Action::DeleteMask(id) => self.delete_mask(id),
+            Action::ApplyMask(id) => self.apply_mask(id),
+            Action::EditMask(editing) => {
+                self.mask_target = editing;
+                false
+            }
             Action::MergeDown(id) => self.merge_down(id),
             Action::BeginFilter(filter) => {
                 self.begin_filter(filter);
@@ -1945,6 +2061,7 @@ impl Session {
         self.guide_drag = None;
         self.guides = Guides::centered(self.document.width(), self.document.height());
         self.transform = None;
+        self.mask_target = false;
         self.filter = None;
         self.fit_pending = true;
         self.composite_dirty = true;
@@ -2069,11 +2186,13 @@ impl Session {
         let bounds = self.renderer.bounds();
         let flat = self.renderer.flatten(&self.document);
         let extension = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-        let renderer = &mut self.renderer;
-        let layer_pixels = |id| renderer.pixels().read_rect(id, bounds);
+        // These formats get each layer as it shows: what a mask hides is
+        // left out, since the mask itself is not written.
+        let document = self.document.clone();
+        let layer_pixels = |id| self.masked_pixels(id);
         match extension.as_deref() {
-            Some(dp_io::PSD_EXTENSION) => dp_io::export_psd(path, &self.document, layer_pixels, &flat),
-            Some(dp_io::ORA_EXTENSION) => dp_io::export_ora(path, &self.document, layer_pixels, &flat),
+            Some(dp_io::PSD_EXTENSION) => dp_io::export_psd(path, &document, layer_pixels, &flat),
+            Some(dp_io::ORA_EXTENSION) => dp_io::export_ora(path, &document, layer_pixels, &flat),
             _ => dp_io::export_image(path, bounds.width, bounds.height, &flat),
         }
         .with_context(|| format!("No se pudo exportar {}", path.display()))
@@ -3609,6 +3728,111 @@ mod tests {
                 props.blend = dp_core::BlendMode::Multiply;
             });
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn layer_masks_hide_without_erasing() {
+        let Some((_turn, mut session)) = session() else { return };
+        let mut ui = UiState::default();
+        hard_brush(&mut ui, [1.0, 0.0, 0.0]);
+        draw_line(&mut session, &mut ui, 20.0);
+        let layer = session.document.active();
+        let bounds = session.renderer.bounds();
+        let paint = session.renderer.pixels().read_rect(layer, bounds);
+
+        // A new mask shows everything, and the tools turn to it.
+        session.apply(Action::AddMask(layer), CANVAS_AREA);
+        assert!(session.document.active_layer().has_mask && session.editing_mask());
+        assert_eq!(pixel(&flat(&mut session), 30, 20), RED);
+
+        // Erasing on the mask hides the paint there, and only there.
+        ui.brush.erase = true;
+        session.pointer(&sample(Phase::Down, 10.0, 20.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Move, 30.0, 20.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Up, 30.0, 20.0), PAINT, &mut ui);
+        let pixels = flat(&mut session);
+        assert_eq!(pixel(&pixels, 20, 20), WHITE);
+        assert_eq!(pixel(&pixels, 45, 20), RED);
+        assert_eq!(session.renderer.pixels().read_rect(layer, bounds), paint, "the paint is untouched");
+
+        // Painting on the mask brings it back.
+        ui.brush.erase = false;
+        session.pointer(&sample(Phase::Down, 10.0, 20.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Move, 20.0, 20.0), PAINT, &mut ui);
+        session.pointer(&sample(Phase::Up, 20.0, 20.0), PAINT, &mut ui);
+        let pixels = flat(&mut session);
+        assert_eq!((pixel(&pixels, 14, 20), pixel(&pixels, 27, 20)), (RED, WHITE));
+
+        // Turned off, the layer shows whole; back on, it hides again.
+        set_props(&mut session, |props| props.mask_enabled = false);
+        assert_eq!(pixel(&flat(&mut session), 27, 20), RED);
+        session.apply(Action::Undo, CANVAS_AREA);
+        assert_eq!(pixel(&flat(&mut session), 27, 20), WHITE);
+
+        // Back on the paint, strokes go to the layer and show through the mask.
+        session.apply(Action::EditMask(false), CANVAS_AREA);
+        hard_brush(&mut ui, [0.0, 0.0, 1.0]);
+        draw_line(&mut session, &mut ui, 20.0);
+        let pixels = flat(&mut session);
+        assert_eq!(
+            (pixel(&pixels, 14, 20), pixel(&pixels, 27, 20), pixel(&pixels, 45, 20)),
+            (BLUE, WHITE, BLUE)
+        );
+
+        // A copy keeps the mask; saving and reopening keeps it too.
+        session.apply(Action::DuplicateLayer(layer), CANVAS_AREA);
+        assert!(session.document.active_layer().has_mask);
+        session.apply(Action::Undo, CANVAS_AREA);
+        let dir = temp_dir("mask");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("masked.dpaint");
+        session.save_to(&path).unwrap();
+        let shown = flat(&mut session);
+        session.modified = false;
+        session.open_path(&path).unwrap();
+        assert!(session.document.active_layer().has_mask);
+        assert_eq!(flat(&mut session), shown);
+        // Exported with layers, each layer goes out as it shows.
+        let layered = dir.join("masked.psd");
+        session.export_to(&layered).unwrap();
+        session.open_path(&layered).unwrap();
+        // To within the rounding of soft edges, which these formats keep
+        // as straight colour.
+        let nearly = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 2);
+        assert!(nearly(&flat(&mut session), &shown));
+        session.open_path(&path).unwrap();
+        let layer = session.document.active();
+
+        // Applying the mask erases what it hid, in one step.
+        session.apply(Action::ApplyMask(layer), CANVAS_AREA);
+        assert!(!session.document.active_layer().has_mask);
+        assert!(nearly(&flat(&mut session), &shown));
+        assert_eq!(pixel(&session.renderer.pixels().read_rect(layer, bounds), 27, 20)[3], 0);
+        session.apply(Action::Undo, CANVAS_AREA);
+        assert!(session.document.active_layer().has_mask);
+        assert_eq!(pixel(&session.renderer.pixels().read_rect(layer, bounds), 27, 20), BLUE);
+
+        // Removing it shows the layer whole; undo brings the mask back as it was.
+        session.apply(Action::DeleteMask(layer), CANVAS_AREA);
+        assert_eq!(pixel(&flat(&mut session), 27, 20), BLUE);
+        session.apply(Action::Undo, CANVAS_AREA);
+        assert_eq!(flat(&mut session), shown);
+
+        // Deleting the layer takes the mask along, and undo restores both.
+        session.apply(Action::AddLayer, CANVAS_AREA);
+        session.apply(Action::DeleteLayer(layer), CANVAS_AREA);
+        assert!(session.document.layer(layer).is_none());
+        session.apply(Action::Undo, CANVAS_AREA);
+        assert!(session.document.layer(layer).unwrap().has_mask);
+        assert_eq!(flat(&mut session), shown);
+
+        // From a selection, the mask shows only what was selected.
+        session.apply(Action::DeleteMask(layer), CANVAS_AREA);
+        ui.tool = Tool::SelectRect;
+        drag(&mut session, &mut ui, (0.0, 0.0), (20.0, 48.0), Combine::Replace);
+        session.apply(Action::AddMask(layer), CANVAS_AREA);
+        let pixels = flat(&mut session);
+        assert_eq!((pixel(&pixels, 14, 20), pixel(&pixels, 45, 20)), (BLUE, WHITE));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

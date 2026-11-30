@@ -62,8 +62,8 @@ impl CanvasRenderer {
     ) -> Self {
         let size = (document.width(), document.height());
         let mut pixels = LayerPixels::new(device.clone(), queue.clone(), size);
-        for layer in document.layers().iter().filter(|layer| !layer.is_folder()) {
-            pixels.create_layer(layer.id);
+        for id in document.pixel_ids() {
+            pixels.create_layer(id);
         }
         let (selection_texture, selection) = create_texture(
             device,
@@ -265,7 +265,8 @@ impl CanvasRenderer {
         // The top-level group that holds the layer being worked on, however
         // deep inside folders it is.
         let working_group = painted.and_then(|id| {
-            let mut root = document.layer(id)?;
+            // Work on a mask is work on its layer, as far as this goes.
+            let mut root = document.layer(id.owner())?;
             while let Some(parent) = root.parent.and_then(|parent| document.layer(parent)) {
                 root = parent;
             }
@@ -293,7 +294,13 @@ impl CanvasRenderer {
     /// a stroke is in progress.
     pub fn merged_pixels(&mut self, below: LayerId, above: &Layer) -> Option<Vec<u8>> {
         let (below, top) = (self.pixels.get(below)?, self.pixels.get(above.id)?);
-        let layer = Blend { view: &top.view, opacity: above.props.opacity, mode: above.props.blend };
+        let mask = above.is_masked().then(|| self.pixels.get(above.id.mask())).flatten();
+        let layer = Blend {
+            view: &top.view,
+            opacity: above.props.opacity,
+            mode: above.props.blend,
+            mask: mask.map(|mask| &mask.view),
+        };
         let mut encoder = self.device.create_command_encoder(&Default::default());
         // The stroke preview is free between strokes and has the right size.
         let target = self.stroke.preview();
@@ -368,12 +375,19 @@ fn groups_in<'a>(
 ) -> Vec<Group<'a>> {
     let mut groups: Vec<Group<'a>> = Vec::new();
     let mut base_shown = false;
+    let mask_of = |layer: &Layer| layer.is_masked().then(|| view_of(layer.id.mask())).flatten();
     for layer in document.children(parent) {
         if is_clipped(document, layer) {
             if let (true, Some(group), Some(view)) =
                 (base_shown && is_shown(layer), groups.last_mut(), view_of(layer.id))
             {
-                group.clipped.push(Blend { view, opacity: layer.props.opacity, mode: layer.props.blend });
+                let mask = mask_of(layer);
+                group.clipped.push(Blend {
+                    view,
+                    opacity: layer.props.opacity,
+                    mode: layer.props.blend,
+                    mask,
+                });
             }
             continue;
         }
@@ -391,6 +405,7 @@ fn groups_in<'a>(
                 source,
                 opacity: layer.props.opacity,
                 mode: layer.props.blend,
+                mask: mask_of(layer),
                 clipped: Vec::new(),
             }),
             None => base_shown = false,

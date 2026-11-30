@@ -201,6 +201,7 @@ pub fn import_ora(path: &Path, max_side: u32) -> Result<LoadedDocument, IoError>
             blend,
             alpha_lock: false,
             clip: false,
+            mask_enabled: true,
         }
     };
 

@@ -10,6 +10,29 @@ use crate::{Mask, Rect};
 #[serde(transparent)]
 pub struct LayerId(pub u64);
 
+impl LayerId {
+    /// Set in the id under which a layer's mask keeps its pixels.
+    const MASK_BIT: u64 = 1 << 63;
+
+    /// The id the pixels of this layer's mask are stored under. A mask is
+    /// kept like a layer of its own, whose transparency is what the mask
+    /// hides.
+    pub fn mask(self) -> LayerId {
+        LayerId(self.0 | Self::MASK_BIT)
+    }
+
+    /// Whether this is the id of a mask's pixels rather than of a layer.
+    pub fn is_mask(self) -> bool {
+        self.0 & Self::MASK_BIT != 0
+    }
+
+    /// The layer these pixels belong to: itself, or the layer whose mask
+    /// this is.
+    pub fn owner(self) -> LayerId {
+        LayerId(self.0 & !Self::MASK_BIT)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlendMode {
@@ -71,6 +94,13 @@ pub struct LayerProps {
     /// paint.
     #[serde(default)]
     pub clip: bool,
+    /// Whether the layer's mask, if it has one, is hiding anything.
+    #[serde(default = "enabled")]
+    pub mask_enabled: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 impl LayerProps {
@@ -82,6 +112,7 @@ impl LayerProps {
             blend: BlendMode::Normal,
             alpha_lock: false,
             clip: false,
+            mask_enabled: true,
         }
     }
 }
@@ -107,11 +138,20 @@ pub struct Layer {
     /// The folder this layer is in, if any.
     #[serde(default)]
     pub parent: Option<LayerId>,
+    /// The layer has a mask: a second image whose transparent parts hide
+    /// the layer.
+    #[serde(default)]
+    pub has_mask: bool,
 }
 
 impl Layer {
     pub fn is_folder(&self) -> bool {
         self.kind == LayerKind::Folder
+    }
+
+    /// Whether a mask is hiding part of the layer right now.
+    pub fn is_masked(&self) -> bool {
+        self.has_mask && self.props.mask_enabled
     }
 }
 
@@ -212,6 +252,9 @@ impl Document {
         ids.sort();
         if let Some(pair) = ids.windows(2).find(|pair| pair[0] == pair[1]) {
             return Err(DocumentError::DuplicateLayerId(pair[0]));
+        }
+        if ids.iter().any(|id| id.is_mask()) {
+            return Err(DocumentError::BadLayerTree("a layer has an id reserved for masks".to_owned()));
         }
         if !ids.contains(&active) {
             return Err(DocumentError::UnknownActiveLayer(active));
@@ -355,7 +398,13 @@ impl Document {
     /// part of the document until inserted through an [`crate::Edit`].
     pub fn new_layer(&mut self) -> Layer {
         let id = self.next_layer_id();
-        Layer { id, props: LayerProps::new(format!("Capa {}", id.0)), kind: LayerKind::Raster, parent: None }
+        Layer {
+            id,
+            props: LayerProps::new(format!("Capa {}", id.0)),
+            kind: LayerKind::Raster,
+            parent: None,
+            has_mask: false,
+        }
     }
 
     /// Allocates a fresh, empty folder, to be inserted through an
@@ -367,6 +416,7 @@ impl Document {
             props: LayerProps::new(format!("Carpeta {}", id.0)),
             kind: LayerKind::Folder,
             parent: None,
+            has_mask: false,
         }
     }
 
@@ -385,6 +435,28 @@ impl Document {
 
     /// Inserts a layer and makes it active. Refused if it would break the
     /// folder structure.
+    /// The ids under which this document keeps pixels: every layer that is
+    /// not a folder, and the mask of every layer that has one.
+    pub fn pixel_ids(&self) -> Vec<LayerId> {
+        let mut ids = Vec::new();
+        for layer in &self.layers {
+            if !layer.is_folder() {
+                ids.push(layer.id);
+            }
+            if layer.has_mask {
+                ids.push(layer.id.mask());
+            }
+        }
+        ids
+    }
+
+    /// Records that `id` has, or no longer has, a mask. Returns whether it
+    /// had one before, or `None` if there is no such layer.
+    pub(crate) fn set_has_mask(&mut self, id: LayerId, has_mask: bool) -> Option<bool> {
+        let layer = self.layers.iter_mut().find(|layer| layer.id == id)?;
+        Some(std::mem::replace(&mut layer.has_mask, has_mask))
+    }
+
     pub(crate) fn insert(&mut self, index: usize, layer: Layer) -> bool {
         if !self.fits_at(index, &layer) {
             return false;

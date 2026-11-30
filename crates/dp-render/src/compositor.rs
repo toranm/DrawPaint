@@ -10,7 +10,7 @@ struct Params {
     opacity: f32,
     mode: u32,
     atop: u32,
-    _padding: u32,
+    masked: u32,
 }
 
 /// The mode numbers `layer_blend.wgsl` switches on.
@@ -42,6 +42,8 @@ pub(crate) struct Blend<'a> {
     pub view: &'a wgpu::TextureView,
     pub opacity: f32,
     pub mode: BlendMode,
+    /// The layer shows only as far as this is opaque.
+    pub mask: Option<&'a wgpu::TextureView>,
 }
 
 /// What a group shows before anything is clipped to it.
@@ -58,6 +60,8 @@ pub(crate) struct Group<'a> {
     pub source: Source<'a>,
     pub opacity: f32,
     pub mode: BlendMode,
+    /// Hides part of the base and of everything clipped to it.
+    pub mask: Option<&'a wgpu::TextureView>,
     pub clipped: Vec<Blend<'a>>,
 }
 
@@ -147,7 +151,7 @@ impl LayerCompositor {
             opacity: layer.opacity.clamp(0.0, 1.0),
             mode: shader_mode(layer.mode),
             atop: atop.into(),
-            _padding: 0,
+            masked: layer.mask.is_some().into(),
         };
         queue.write_buffer(params, 0, bytemuck::bytes_of(&uniform));
         let texture = |binding, view| wgpu::BindGroupEntry {
@@ -161,6 +165,8 @@ impl LayerCompositor {
                 texture(0, backdrop),
                 texture(1, layer.view),
                 wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+                // Without a mask the slot still needs a texture.
+                texture(3, layer.mask.unwrap_or(layer.view)),
             ],
         });
         let mut pass = color_pass(encoder, "layer blend", target, wgpu::LoadOp::Load);
@@ -291,7 +297,7 @@ impl LayerCompositor {
             built = Some(next);
         }
         let view = built.map_or(base, |index| self.group_targets[index].1.clone());
-        let layer = Blend { view: &view, opacity: group.opacity, mode: group.mode };
+        let layer = Blend { view: &view, opacity: group.opacity, mode: group.mode, mask: group.mask };
 
         let next = 1 - current;
         let (target, backdrop) = (self.pair(level)[next].1.clone(), self.pair(level)[current].1.clone());

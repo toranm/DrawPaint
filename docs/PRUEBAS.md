@@ -44,6 +44,7 @@ Marca cada casilla al probarla. Si algo falla, basta con decir qué punto es y q
 - [ ] **PSD**: exportar un dibujo con varias capas, una carpeta y algún modo de fusión, y abrirlo en Photoshop, Clip Studio o Krita: comprobar capas, nombres (con tildes), carpetas, opacidad y que se ve igual. Y al revés: abrir en DrawPaint un PSD hecho en otro programa.
 - [ ] **ORA**: lo mismo con Krita o MyPaint.
 - [ ] **Cerrar huecos** (cubo y varita): con un dibujo de líneas que no cierran del todo, el relleno se queda dentro; comprobar si el clic tarda en un lienzo grande.
+- [ ] **Máscaras de capa**: añadir una, ocultar con el borrador y recuperar con el pincel, desactivarla, aplicarla, quitarla; crear una desde una selección; guardar y reabrir.
 
 ## Con cuidado
 

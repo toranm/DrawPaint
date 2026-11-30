@@ -437,6 +437,7 @@ fn parse_record(reader: &mut Reader<'_>) -> Result<Parsed, IoError> {
         blend,
         alpha_lock: flags & 0b1 != 0,
         clip,
+        mask_enabled: true,
     };
     Ok(Parsed { top, left, width, height, channels, props, divider })
 }
@@ -634,6 +635,7 @@ pub(crate) mod tests {
             blend: BlendMode::Multiply,
             alpha_lock: true,
             clip: false,
+            mask_enabled: true,
         };
         let inner_id = inner.id;
         history.perform(

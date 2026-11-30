@@ -18,8 +18,9 @@ pub const DOCUMENT_EXTENSION: &str = "dpaint";
 const FORMAT_NAME: &str = "drawpaint";
 /// Version 2 added the `alpha_lock` and `clip` layer properties and more
 /// blend modes; version 3 added layer folders (`kind` and `parent`) and the
-/// thumbnail. Older files load with those absent.
-const FORMAT_VERSION: u32 = 3;
+/// thumbnail; version 4 added layer masks (`has_mask`, `mask_enabled` and
+/// the `masks` folder). Older files load with those absent.
+const FORMAT_VERSION: u32 = 4;
 const MANIFEST_PATH: &str = "manifest.json";
 const MERGED_PATH: &str = "merged.png";
 const THUMBNAIL_PATH: &str = "thumbnail.png";
@@ -52,8 +53,11 @@ pub struct LoadedDocument {
     pub layers: Vec<(LayerId, Vec<u8>)>,
 }
 
+/// Where the pixels kept under `id` are in the archive: a layer's own, or
+/// its mask's.
 fn layer_path(id: LayerId) -> String {
-    format!("layers/{}.rgba", id.0)
+    let folder = if id.is_mask() { "masks" } else { "layers" };
+    format!("{folder}/{}.rgba", id.owner().0)
 }
 
 /// Saves `document` to `path`.
@@ -95,11 +99,11 @@ pub fn save_document(
         zip.start_file(MANIFEST_PATH, deflated)?;
         serde_json::to_writer_pretty(&mut zip, &manifest)?;
 
-        // Folders have no pixels of their own.
-        for layer in document.layers().iter().filter(|layer| !layer.is_folder()) {
-            let pixels = layer_pixels(layer.id);
+        // Layers that are not folders, and the masks of those that have one.
+        for id in document.pixel_ids() {
+            let pixels = layer_pixels(id);
             check_buffer(width, height, &pixels)?;
-            zip.start_file(layer_path(layer.id), deflated)?;
+            zip.start_file(layer_path(id), deflated)?;
             zip.write_all(&pixels)?;
         }
 
@@ -184,8 +188,8 @@ pub fn load_document(path: &Path, max_side: u32) -> Result<LoadedDocument, IoErr
 
     let expected = width as usize * height as usize * 4;
     let mut pixels = Vec::with_capacity(document.layers().len());
-    for layer in document.layers().iter().filter(|layer| !layer.is_folder()) {
-        let name = layer_path(layer.id);
+    for id in document.pixel_ids() {
+        let name = layer_path(id);
         let entry =
             zip.by_name(&name).map_err(|_| IoError::Corrupt(format!("layer data {name} is missing")))?;
         let mut data = Vec::new();
@@ -195,7 +199,7 @@ pub fn load_document(path: &Path, max_side: u32) -> Result<LoadedDocument, IoErr
         if data.len() != expected {
             return Err(IoError::Corrupt(format!("layer data {name} has the wrong size")));
         }
-        pixels.push((layer.id, data));
+        pixels.push((id, data));
     }
     Ok(LoadedDocument { document, layers: pixels })
 }
@@ -298,6 +302,7 @@ mod tests {
             blend: BlendMode::SoftLight,
             alpha_lock: true,
             clip: true,
+            mask_enabled: true,
         };
         history.perform_props(top_id, props, &mut document);
         document.set_active(bottom);

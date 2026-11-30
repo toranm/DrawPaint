@@ -9,7 +9,9 @@ struct Params {
     // changes colour where the backdrop already has paint, and never the
     // backdrop's transparency.
     atop: u32,
-    _padding: u32,
+    // Non-zero when the layer has a mask: it shows only as far as the mask
+    // is opaque.
+    masked: u32,
 }
 
 const MODE_MULTIPLY: u32 = 1u;
@@ -32,6 +34,7 @@ const MODE_LUMINOSITY: u32 = 16u;
 @group(0) @binding(0) var backdrop: texture_2d<f32>;
 @group(0) @binding(1) var layer: texture_2d<f32>;
 @group(0) @binding(2) var<uniform> params: Params;
+@group(0) @binding(3) var mask: texture_2d<f32>;
 
 fn straight(color: vec4<f32>) -> vec3<f32> {
     if color.a <= 0.0 {
@@ -131,7 +134,10 @@ fn blend(below: vec3<f32>, above: vec3<f32>, mode: u32) -> vec3<f32> {
 fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(position.xy);
     let below = textureLoad(backdrop, pixel, 0);
-    let above = textureLoad(layer, pixel, 0) * params.opacity;
+    var above = textureLoad(layer, pixel, 0) * params.opacity;
+    if params.masked != 0u {
+        above *= textureLoad(mask, pixel, 0).a;
+    }
     let mixed = blend(straight(below), straight(above), params.mode);
     // The blend function applies where both have coverage.
     let both = mixed * (above.a * below.a) + below.rgb * (1.0 - above.a);
