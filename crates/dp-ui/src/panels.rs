@@ -21,12 +21,11 @@ pub(crate) fn menu_bar(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("Archivo", |ui| {
                 if ui.add(Button::new("Nuevo…").shortcut_text("Ctrl+N")).clicked() {
-                    let document = frame.document;
-                    state.new_canvas = Some([document.width(), document.height()]);
+                    state.new_canvas = Some(crate::NewCanvas::like(frame.document));
                 }
                 menu_item(ui, actions, "Abrir…", "Ctrl+O", Action::Open);
-                if ui.add_enabled(!frame.gallery.is_empty(), Button::new("Galería…")).clicked() {
-                    state.gallery_open = true;
+                if ui.button("Inicio").on_hover_text("Tus dibujos recientes.").clicked() {
+                    state.home_open = true;
                 }
                 ui.separator();
                 menu_item(ui, actions, "Guardar", "Ctrl+S", Action::Save);

@@ -7,6 +7,7 @@
 //! planned for phase 4.
 
 mod dialogs;
+mod home;
 mod panels;
 
 use dp_brush::{BrushLibrary, BrushParams};
@@ -67,6 +68,23 @@ impl Default for FloodSettings {
     }
 }
 
+/// What the "new canvas" dialog is set to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewCanvas {
+    /// Width and height in pixels.
+    pub size: [u32; 2],
+    /// Colour of the paper under the layers.
+    pub background: [u8; 3],
+}
+
+impl NewCanvas {
+    /// A canvas like the one of `document`.
+    pub fn like(document: &Document) -> Self {
+        let background = document.background.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+        Self { size: [document.width(), document.height()], background }
+    }
+}
+
 /// Everything the panels own and can edit directly.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiState {
@@ -100,10 +118,11 @@ pub struct UiState {
     /// Closed shapes are filled with colour instead of outlined with the
     /// brush.
     pub shape_filled: bool,
-    /// Size fields of the "new canvas" dialog while it is open.
-    pub new_canvas: Option<[u32; 2]>,
-    /// The gallery of recent drawings is showing.
-    pub gallery_open: bool,
+    /// The "new canvas" dialog, while it is open.
+    pub new_canvas: Option<NewCanvas>,
+    /// The start page, with the recent drawings, is showing instead of the
+    /// canvas.
+    pub home_open: bool,
 }
 
 impl Default for UiState {
@@ -127,7 +146,7 @@ impl Default for UiState {
             shape: ShapeKind::default(),
             shape_filled: false,
             new_canvas: None,
-            gallery_open: false,
+            home_open: false,
         }
     }
 }
@@ -275,6 +294,8 @@ pub enum Action {
     New {
         width: u32,
         height: u32,
+        /// Colour of the paper under the layers, straight sRGB.
+        background: [f32; 3],
     },
     Open,
     Save,
@@ -379,6 +400,13 @@ pub struct UiOutput {
 
 pub fn show(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>) -> UiOutput {
     let mut actions = Vec::new();
+    if state.home_open {
+        // The start page takes the whole window; the canvas waits behind.
+        let canvas_rect = ui.available_rect_before_wrap();
+        home::show(ui, state, frame, &mut actions);
+        dialogs::show(ui.ctx(), state, frame, &mut actions);
+        return UiOutput { canvas_rect, actions };
+    }
     panels::menu_bar(ui, state, frame, &mut actions);
     panels::tool_panel(ui, state, frame, &mut actions);
     panels::layer_panel(ui, frame, &mut actions);

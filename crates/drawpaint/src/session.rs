@@ -48,6 +48,7 @@ enum Guarded {
     New {
         width: u32,
         height: u32,
+        background: [f32; 3],
     },
     Open,
     /// Open the drawing at this position of the recent list.
@@ -1820,8 +1821,8 @@ impl Session {
                 }
                 changed
             }
-            Action::New { width, height } => {
-                self.guarded(Guarded::New { width, height });
+            Action::New { width, height, background } => {
+                self.guarded(Guarded::New { width, height, background });
                 false
             }
             Action::Open => {
@@ -1880,7 +1881,7 @@ impl Session {
                 self.exit_requested = true;
                 Ok(())
             }
-            Guarded::New { width, height } => self.new_document(width, height),
+            Guarded::New { width, height, background } => self.new_document(width, height, background),
             Guarded::Open => self.open(),
             Guarded::OpenRecent(index) => self.open_recent(index),
         };
@@ -1932,13 +1933,14 @@ impl Session {
         self.composite_dirty = true;
     }
 
-    fn new_document(&mut self, width: u32, height: u32) -> anyhow::Result<()> {
+    fn new_document(&mut self, width: u32, height: u32, background: [f32; 3]) -> anyhow::Result<()> {
         let max = CanvasRenderer::max_side(&self.device);
         anyhow::ensure!(
             width <= max && height <= max,
             "El lienzo de {width} × {height} px supera el máximo de {max} px de este equipo."
         );
-        let document = Document::new(width, height)?;
+        let mut document = Document::new(width, height)?;
+        document.background = background.map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 1.0 });
         self.set_document(document, &[], None);
         Ok(())
     }
@@ -2132,7 +2134,7 @@ mod tests {
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
         let mut session = Session::new(&device, &queue, dp_render::CANVAS_FORMAT).unwrap();
         // A small canvas shown 1:1 keeps the test fast and coordinates simple.
-        session.new_document(64, 48).unwrap();
+        session.new_document(64, 48, [1.0; 3]).unwrap();
         session.view = ViewTransform::default();
         session.fit_pending = false;
         Some((turn, session))
@@ -2300,7 +2302,7 @@ mod tests {
         session.export_to(&png).unwrap();
 
         // Start over, then load the saved document back.
-        session.new_document(16, 16).unwrap();
+        session.new_document(16, 16, [1.0; 3]).unwrap();
         assert_ne!(session.document, document);
         session.open_path(&file).unwrap();
         assert_eq!(session.document, document);
@@ -2333,11 +2335,13 @@ mod tests {
         assert!(session.modified);
 
         // A new canvas discards the work only after confirmation.
-        session.apply(Action::New { width: 20, height: 10 }, CANVAS_AREA);
+        session.apply(Action::New { width: 20, height: 10, background: [0.0, 0.0, 1.0] }, CANVAS_AREA);
         assert_eq!(session.document.width(), 64, "nothing is replaced before the answer");
         session.apply(Action::UnsavedDiscard, CANVAS_AREA);
         assert_eq!((session.document.width(), session.document.height()), (20, 10));
         assert!(!session.modified);
+        // The paper has the colour asked for.
+        assert_eq!(flat(&mut session)[..4], BLUE);
 
         // With nothing to lose, closing is immediate.
         session.request_close();
@@ -2795,7 +2799,7 @@ mod tests {
         assert_eq!(autosave::pending(&dir).len(), 1);
 
         // Replacing the document on purpose removes its copy.
-        session.new_document(8, 8).unwrap();
+        session.new_document(8, 8, [1.0; 3]).unwrap();
         assert!(autosave::pending(&dir).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2944,7 +2948,7 @@ mod tests {
 
         // In a smaller canvas the content no longer fits where it was, so
         // it is centred and cropped.
-        session.new_document(8, 8).unwrap();
+        session.new_document(8, 8, [1.0; 3]).unwrap();
         session.apply(Action::Paste, CANVAS_AREA);
         session.apply(Action::ApplyTransform, CANVAS_AREA);
         assert_eq!(session.document.layers().len(), 2);
@@ -3040,7 +3044,7 @@ mod tests {
         assert_eq!(frame_count(&session), 4);
 
         // A new canvas starts a new timelapse; reopening brings the old one back.
-        session.new_document(16, 16).unwrap();
+        session.new_document(16, 16, [1.0; 3]).unwrap();
         assert_eq!(frame_count(&session), 0);
         session.open_path(&file).unwrap();
         assert_eq!(frame_count(&session), 4);
@@ -3215,7 +3219,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("folders.dpaint");
         session.save_to(&file).unwrap();
-        session.new_document(8, 8).unwrap();
+        session.new_document(8, 8, [1.0; 3]).unwrap();
         session.open_path(&file).unwrap();
         assert_eq!(session.document, document);
         assert_eq!(flat(&mut session), image);

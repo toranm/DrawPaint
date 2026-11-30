@@ -197,8 +197,7 @@ impl State {
         if let Some(path) = &opened {
             session.open_at_startup(std::path::Path::new(path));
         }
-        let mut ui =
-            UiState { gallery_open: opened.is_none() && !session.recent().is_empty(), ..Default::default() };
+        let mut ui = UiState { home_open: opened.is_none(), ..Default::default() };
         let brushes_file = crate::autosave::data_dir().map(|dir| dir.join("brushes.json"));
         if let Some(file) = &brushes_file {
             crate::brushes::load(&mut ui.library, file);
@@ -407,7 +406,7 @@ impl State {
             (true, true, "i") => Some(Action::InvertSelection),
             (true, false, "n") => {
                 let document = self.session.document();
-                self.ui.new_canvas = Some([document.width(), document.height()]);
+                self.ui.new_canvas = Some(dp_ui::NewCanvas::like(document));
                 None
             }
             _ => None,
@@ -441,7 +440,7 @@ impl State {
     /// not covered by a popup or other floating UI.
     fn is_over_canvas(&self, pos: Vec2) -> bool {
         let pos = egui::pos2(pos.x, pos.y);
-        if !self.canvas_rect.contains(pos) || self.session.is_blocked() {
+        if !self.canvas_rect.contains(pos) || self.session.is_blocked() || self.ui.home_open {
             return false;
         }
         let points = pos / self.egui_ctx.pixels_per_point();

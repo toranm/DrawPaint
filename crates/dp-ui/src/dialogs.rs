@@ -57,95 +57,104 @@ pub(crate) fn show(ctx: &egui::Context, state: &mut UiState, frame: &Frame<'_>, 
                 }
             });
         });
-    } else if state.gallery_open && state.new_canvas.is_none() {
-        gallery(ctx, state, frame, actions);
-    } else if let Some(size) = &mut state.new_canvas {
-        let max = frame.max_canvas_side;
-        let mut close = false;
-        Modal::new(Id::unique("new_canvas")).show(ctx, |ui| {
-            ui.heading("Lienzo nuevo");
-            egui::Grid::new("new_canvas_size").show(ui, |ui| {
-                ui.label("Ancho");
-                ui.add(egui::DragValue::new(&mut size[0]).range(1..=max).suffix(" px"));
-                ui.end_row();
-                ui.label("Alto");
-                ui.add(egui::DragValue::new(&mut size[1]).range(1..=max).suffix(" px"));
-                ui.end_row();
-            });
-            ui.weak(format!("Máximo en este equipo: {max} px por lado"));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Crear").clicked() {
-                    actions.push(Action::New { width: size[0], height: size[1] });
-                    close = true;
-                }
-                if ui.button("Cancelar").clicked() {
-                    close = true;
-                }
-            });
-        });
-        if close {
-            state.new_canvas = None;
-        }
+    } else if state.new_canvas.is_some() {
+        new_canvas(ctx, state, frame, actions);
     }
 }
 
-/// Side of a gallery thumbnail, in points.
-const THUMBNAIL_SIDE: f32 = 128.0;
-const GALLERY_COLUMNS: usize = 4;
+/// Canvas sizes offered ready-made: name, width and height in pixels.
+const CANVAS_PRESETS: [(&str, u32, u32); 8] = [
+    ("Cuadrado", 2048, 2048),
+    ("Cuadrado grande", 4096, 4096),
+    ("Retrato 3:4", 1536, 2048),
+    ("Pantalla Full HD", 1920, 1080),
+    ("Pantalla 4K", 3840, 2160),
+    ("A4 a 300 ppp", 2480, 3508),
+    ("A5 a 300 ppp", 1748, 2480),
+    ("Viñeta web", 800, 1280),
+];
+/// Paper colours offered ready-made.
+const PAPER_PRESETS: [(&str, [u8; 3]); 4] = [
+    ("Blanco", [255, 255, 255]),
+    ("Crema", [245, 238, 220]),
+    ("Gris", [128, 128, 128]),
+    ("Negro", [0, 0, 0]),
+];
+/// Side of the box the new canvas is previewed in, in points.
+const CANVAS_PREVIEW_SIDE: f32 = 190.0;
 
-/// The recent drawings as a grid of thumbnails to pick from.
-fn gallery(ctx: &egui::Context, state: &mut UiState, frame: &Frame<'_>, actions: &mut Vec<Action>) {
-    Modal::new(Id::unique("gallery")).show(ctx, |ui| {
-        ui.heading("Tus dibujos");
+fn new_canvas(ctx: &egui::Context, state: &mut UiState, frame: &Frame<'_>, actions: &mut Vec<Action>) {
+    let Some(mut canvas) = state.new_canvas else { return };
+    let max = frame.max_canvas_side;
+    let mut close = false;
+    Modal::new(Id::unique("new_canvas")).show(ctx, |ui| {
+        ui.heading("Lienzo nuevo");
         ui.add_space(4.0);
-        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-            egui::Grid::new("gallery_grid").spacing([12.0, 12.0]).show(ui, |ui| {
-                for (index, item) in frame.gallery.iter().enumerate() {
-                    ui.vertical(|ui| {
-                        ui.set_width(THUMBNAIL_SIDE);
-                        let clicked = match item.thumbnail {
-                            Some((texture, [width, height])) => {
-                                // Fit the picture in the square, keeping its shape.
-                                let scale = THUMBNAIL_SIDE / width.max(height).max(1.0);
-                                let size = egui::vec2(width * scale, height * scale);
-                                let image = egui::load::SizedTexture::new(texture, size);
-                                ui.add_sized([THUMBNAIL_SIDE, THUMBNAIL_SIDE], egui::Button::image(image))
-                                    .clicked()
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(230.0);
+                let current = CANVAS_PRESETS.iter().find(|(_, w, h)| [*w, *h] == canvas.size);
+                egui::ComboBox::from_label("Tamaño")
+                    .selected_text(current.map_or("A medida", |(name, ..)| name))
+                    .show_ui(ui, |ui| {
+                        for (name, width, height) in CANVAS_PRESETS {
+                            let fits = width <= max && height <= max;
+                            let label = format!("{name} · {width} × {height}");
+                            let chosen = canvas.size == [width, height];
+                            if ui.add_enabled(fits, egui::Button::selectable(chosen, label)).clicked() {
+                                canvas.size = [width, height];
                             }
-                            None => ui
-                                .add_sized(
-                                    [THUMBNAIL_SIDE, THUMBNAIL_SIDE],
-                                    egui::Button::new("Sin vista previa"),
-                                )
-                                .clicked(),
-                        };
-                        ui.add(egui::Label::new(item.name).truncate());
-                        if clicked {
-                            actions.push(Action::OpenRecent(index));
-                            state.gallery_open = false;
                         }
                     });
-                    if (index + 1) % GALLERY_COLUMNS == 0 {
-                        ui.end_row();
-                    }
+                egui::Grid::new("new_canvas_size").show(ui, |ui| {
+                    ui.label("Ancho");
+                    ui.add(egui::DragValue::new(&mut canvas.size[0]).range(1..=max).suffix(" px"));
+                    ui.end_row();
+                    ui.label("Alto");
+                    ui.add(egui::DragValue::new(&mut canvas.size[1]).range(1..=max).suffix(" px"));
+                    ui.end_row();
+                });
+                if ui.button("Girar").on_hover_text("Intercambia ancho y alto.").clicked() {
+                    canvas.size.swap(0, 1);
                 }
+                ui.add_space(6.0);
+                ui.label("Color del papel");
+                ui.horizontal(|ui| {
+                    ui.color_edit_button_srgb(&mut canvas.background);
+                    for (name, color) in PAPER_PRESETS {
+                        if ui.selectable_label(canvas.background == color, name).clicked() {
+                            canvas.background = color;
+                        }
+                    }
+                });
+                ui.weak(format!("Máximo en este equipo: {max} px por lado"));
             });
+            ui.add_space(8.0);
+            // The canvas in miniature: its shape and the colour of its paper.
+            let side = CANVAS_PREVIEW_SIDE;
+            let (area, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+            let [width, height] = canvas.size.map(|length| length.max(1) as f32);
+            let shape = egui::vec2(width, height) / width.max(height) * (side - 16.0);
+            let paper = egui::Rect::from_center_size(area.center(), shape.max(egui::vec2(2.0, 2.0)));
+            let [r, g, b] = canvas.background;
+            let painter = ui.painter();
+            painter.rect_filled(area, 4.0, ui.visuals().extreme_bg_color);
+            painter.rect_filled(paper, 0.0, egui::Color32::from_rgb(r, g, b));
+            painter.rect_stroke(paper, 0.0, (1.0, egui::Color32::from_gray(110)), egui::StrokeKind::Outside);
         });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.button("Lienzo nuevo…").clicked() {
-                let document = frame.document;
-                state.new_canvas = Some([document.width(), document.height()]);
-                state.gallery_open = false;
+            if ui.button("Crear").clicked() {
+                let [width, height] = canvas.size;
+                let background = canvas.background.map(|c| f32::from(c) / 255.0);
+                actions.push(Action::New { width, height, background });
+                state.home_open = false;
+                close = true;
             }
-            if ui.button("Abrir otro…").clicked() {
-                actions.push(Action::Open);
-                state.gallery_open = false;
-            }
-            if ui.button("Cerrar").clicked() {
-                state.gallery_open = false;
+            if ui.button("Cancelar").clicked() {
+                close = true;
             }
         });
     });
+    state.new_canvas = (!close).then_some(canvas);
 }
