@@ -328,9 +328,13 @@ Los tests de render exigen un adaptador gráfico en CI (`DP_REQUIRE_GPU=1`): WAR
 - Ventana de referencia con zoom y toma de color. Paleta de colores (formato `.gpl` de GIMP) y colores recientes.
 - Instalador MSI (WiX) y zip portable, generados en cada ejecución de CI y publicados en las releases.
 
+- Interfaz: barra de comandos y columna de herramientas con iconos (fuente Phosphor, MIT), círculo cromático, navegador, página de inicio con galería y diálogo de lienzo nuevo con tamaños estándar, color de papel y vista previa. Ctrl + `+`/`−` amplía el lienzo. **Sin probar en Windows.**
+
 Siguiente: fase 4 (PSD y ORA, texto, perspectiva y malla, máscaras de capa, i18n, atajos y preferencias).
 
 Limitaciones conocidas de lo ya hecho:
+
+- **Interfaz**: los paneles son fijos (no se pueden mover, acoplar ni ocultar). La lista de pinceles sigue siendo de texto, sin miniatura del trazo. El navegador no tiene mipmaps: en lienzos muy grandes la miniatura puede verse granulada.
 
 - **Reglas**: con varias reglas activas el trazo no empieza a dibujarse hasta que se ha movido unos 8 px de pantalla, que es cuando se sabe cuál sigue. La perspectiva no dibuja la línea del horizonte ni una rejilla. Con una regla activa el estabilizador no actúa (la regla ya fija el trazo). La regla de líneas paralelas toma su dirección del ángulo ajustado, no del primer movimiento del trazo. Las guías no se guardan en el archivo y vuelven al centro al abrir otro documento.
 - **Simetría**: las copias reflejadas giran la punta pero no la voltean (se nota solo con puntas de textura asimétricas).
@@ -349,7 +353,7 @@ Limitaciones conocidas de lo ya hecho:
 - **Difumino**: cada toque del pincel es una pasada de GPU, así que trazos muy rápidos con pinceles de espaciado pequeño pueden cargar equipos modestos. **Desenfoque**: alcance máximo de 8 px por pasada.
 - **Galería**: lista los últimos 24 dibujos abiertos o guardados; no explora carpetas ni permite borrar o renombrar desde ella.
 - **Timelapse**: las copias de recuperación no lo incluyen (tras un cierre inesperado se recupera el dibujo, no su grabación). Los fotogramas de trabajo viven en la carpeta temporal del sistema hasta que se guarda el documento. El GIF se limita a 400 fotogramas de 720 px.
-- **Degradado**: un solo color hacia transparente; sin degradados de varios colores ni vista previa del resultado mientras se arrastra (solo la línea).
+- **Degradado**: un solo color hacia transparente; sin degradados de varios colores.
 - **Firma de código**: el ejecutable no está firmado, por lo que SmartScreen avisa al abrir una copia descargada con el navegador. El workflow de release con SignPath está escrito pero no se ha ejecutado nunca y falta el alta en SignPath; ver [SIGNING.md](SIGNING.md).
 - **Portapapeles**: interno de la app; todavía no se comparte con el portapapeles del sistema (no se puede pegar desde otro programa ni hacia él).
 - **Copias de recuperación**: se guardan en `%APPDATA%\DrawPaint\recovery` (Windows) o `~/.local/share/DrawPaint/recovery` (Linux). La lectura de las capas desde la GPU ocurre en el hilo principal (solo la compresión y la escritura van en segundo plano), así que en lienzos grandes puede notarse una pausa breve. Con dos ventanas abiertas a la vez, la segunda ofrece recuperar la copia de la primera.

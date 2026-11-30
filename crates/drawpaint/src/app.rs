@@ -146,6 +146,9 @@ struct State {
     /// Where the user's palette is kept between runs.
     palette_file: Option<std::path::PathBuf>,
     reference: Option<Reference>,
+    /// The flattened picture as textures egui can draw, for the navigator,
+    /// with the document they belong to.
+    navigator: Option<(u64, [egui::TextureId; 2])>,
     gallery: Vec<GalleryEntry>,
     /// Canvas area in physical pixels, from the last UI pass.
     canvas_rect: egui::Rect,
@@ -176,6 +179,7 @@ impl State {
         let egui_ctx = egui::Context::default();
         // Ctrl with + and - zooms the canvas, not the panels around it.
         egui_ctx.options_mut(|options| options.zoom_with_keyboard = false);
+        dp_ui::icons::install(&egui_ctx);
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -227,6 +231,7 @@ impl State {
             brushes_file,
             palette_file,
             reference: None,
+            navigator: None,
             gallery: Vec::new(),
             canvas_rect: egui::Rect::NOTHING,
             title: String::new(),
@@ -596,8 +601,27 @@ impl State {
             .collect();
     }
 
+    /// Keeps the navigator's textures those of the open document.
+    fn refresh_navigator(&mut self) {
+        let serial = self.session.document_serial();
+        if self.navigator.is_some_and(|(shown, _)| shown == serial) {
+            return;
+        }
+        if let Some((_, textures)) = self.navigator.take() {
+            for texture in textures {
+                self.egui_renderer.free_texture(&texture);
+            }
+        }
+        let (views, _) = self.session.composite_views();
+        let device = &self.gpu.device;
+        let textures = views
+            .map(|view| self.egui_renderer.register_native_texture(device, view, wgpu::FilterMode::Linear));
+        self.navigator = Some((serial, textures));
+    }
+
     fn redraw(&mut self) {
         self.refresh_gallery();
+        self.refresh_navigator();
         let pixels_per_point = egui_winit::pixels_per_point(&self.egui_ctx, &self.window);
         let last = self.pointer.last_sample();
         let pointer_info = PointerInfo {
@@ -627,6 +651,13 @@ impl State {
                 .collect();
             let mut frame = self.session.frame(pointer_info, max_side);
             frame.gallery = &gallery;
+            let area = self.canvas_rect;
+            let corners = [area.left_top(), area.right_top(), area.right_bottom(), area.left_bottom()];
+            frame.navigator = self.navigator.map(|(_, textures)| dp_ui::Navigator {
+                texture: textures[self.session.composite_views().1],
+                view: corners
+                    .map(|corner| self.session.view.to_canvas(glam::vec2(corner.x, corner.y)).to_array()),
+            });
             frame.reference = self.reference.as_ref().map(|reference| dp_ui::ReferenceImage {
                 texture: reference.texture.id(),
                 size: reference.size,

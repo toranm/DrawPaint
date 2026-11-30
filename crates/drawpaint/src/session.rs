@@ -231,6 +231,7 @@ pub struct Session {
     target_format: wgpu::TextureFormat,
 
     document: Document,
+    document_serial: u64,
     renderer: CanvasRenderer,
     history: History,
     path: Option<PathBuf>,
@@ -291,6 +292,7 @@ impl Session {
             queue: queue.clone(),
             target_format,
             document,
+            document_serial: 0,
             renderer,
             history: History::new(HISTORY_BUDGET_BYTES),
             path: None,
@@ -749,6 +751,7 @@ impl Session {
             filter: self.filter.map(|(_, filter)| filter),
             can_paste: self.clipboard.is_some(),
             reference: None,
+            navigator: None,
             recovery: self.recovery.as_ref().map(|(_, description)| description.as_str()),
             timelapse: self
                 .timelapse
@@ -1698,8 +1701,14 @@ impl Session {
         }
 
         // Everything below changes or reads the document as a whole.
-        let view_only =
-            matches!(action, Action::FitView | Action::ActualSize | Action::Zoom(_) | Action::ResetRotation);
+        let view_only = matches!(
+            action,
+            Action::FitView
+                | Action::ActualSize
+                | Action::Zoom(_)
+                | Action::CenterView(_)
+                | Action::ResetRotation
+        );
         if !view_only {
             self.finish_stroke();
             // Anything else acts on the layers as they are, so content
@@ -1719,6 +1728,10 @@ impl Session {
             }
             Action::Zoom(factor) => {
                 self.view.zoom_about(center, factor);
+                false
+            }
+            Action::CenterView([x, y]) => {
+                self.view.pan(center - self.view.to_screen(vec2(x, y)));
                 false
             }
             Action::ResetRotation => {
@@ -1911,6 +1924,7 @@ impl Session {
             renderer.pixels().write_rect(*id, bounds, pixels);
         }
         self.document = document;
+        self.document_serial += 1;
         self.renderer = renderer;
         self.history = History::new(HISTORY_BUDGET_BYTES);
         self.path = path;
@@ -2084,6 +2098,18 @@ impl Session {
             self.composite(encoder);
         }
         self.renderer.set_view(self.view.canvas_to_screen(), target_size);
+    }
+
+    /// The two textures the flattened picture alternates between, and which
+    /// of them holds the latest. They change when another document is
+    /// opened, which `document_serial` tells.
+    pub fn composite_views(&self) -> ([&wgpu::TextureView; 2], usize) {
+        self.renderer.composite_views()
+    }
+
+    /// Goes up every time the open document is replaced by another.
+    pub fn document_serial(&self) -> u64 {
+        self.document_serial
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {

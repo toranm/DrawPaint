@@ -11,10 +11,11 @@ App de dibujo y pintura digital open source, escrita en Rust, para Windows y Lin
 - **Reglas**: líneas paralelas, puntos de fuga, círculos y elipses, hasta cuatro a la vez, con ajustes de **perspectiva** de 1, 2 y 3 puntos de fuga. **Simetría**: espejo, espejo doble, rotación y caleidoscopio. Sus tiradores se mueven sobre el lienzo.
 - **Formas**: línea, rectángulo y elipse, con el contorno trazado por el pincel actual o rellenas.
 - **Filtros** con vista previa: brillo y contraste, tono/saturación/luminosidad, desenfoque gaussiano, enfocar, mosaico, posterizar, escala de grises e invertir.
+- **Interfaz con iconos**: barra de comandos, columna de herramientas, círculo cromático con cuadrado de saturación y brillo, y **navegador** con la vista general del dibujo.
+- **Página de inicio** con la galería de dibujos recientes y un botón + para empezar uno nuevo eligiendo tamaño estándar y color del papel.
 - **Paleta de colores** propia (compatible con las paletas `.gpl` de GIMP), colores recientes y **ventana de referencia** para tener una imagen a la vista y tomar colores de ella.
 - **Capas**: crear, duplicar, borrar, fusionar, reordenar, ocultar, renombrar, opacidad, 17 modos de fusión, recorte a la capa inferior y bloqueo de alfa. **Carpetas** para agruparlas, con su propia opacidad y modo de fusión.
-- **Galería de inicio** con los dibujos recientes y sus miniaturas.
-- **Degradado** lineal o radial.
+- **Degradado** lineal o radial, que se ve mientras se arrastra.
 - **Cubo de relleno** con tolerancia, referencia a todas las capas o solo a la activa, y expansión bajo el borde de las líneas.
 - **Selección**: rectángulo, lazo y varita mágica; añadir, quitar, invertir. Pinceles, cubo y borrado respetan la selección.
 - **Transformación**: mover, escalar, rotar y voltear el contenido de la capa o de la selección.
@@ -52,7 +53,7 @@ cargo run --release -p drawpaint
 | Copiar / cortar / pegar | Ctrl+C / Ctrl+X / Ctrl+V |
 | Tamaño del pincel | `[` y `]` |
 | Deshacer / rehacer | Ctrl+Z / Ctrl+Y |
-| Zoom | Rueda |
+| Zoom | Rueda, o Ctrl + `+` / `−` |
 | Rotar la vista | Mayús + rueda |
 | Mover la vista | Botón central, o Espacio + arrastrar |
 | Ajustar a la ventana / zoom al 100 % | Ctrl+0 / Ctrl+1 |

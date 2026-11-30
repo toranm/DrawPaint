@@ -6,8 +6,10 @@
 //! UI strings are Spanish for now. Translations arrive with the i18n work
 //! planned for phase 4.
 
+mod color;
 mod dialogs;
 mod home;
+pub mod icons;
 mod panels;
 
 use dp_brush::{BrushLibrary, BrushParams};
@@ -100,6 +102,10 @@ pub struct UiState {
     pub brush_name: String,
     /// Straight sRGB-encoded paint colour.
     pub color: [f32; 3],
+    /// The paint colour as hue, saturation and brightness, each 0..=1. The
+    /// colour picker keeps it, since the colour alone does not give the hue
+    /// of a grey.
+    pub hsv: [f32; 3],
     /// The user's colour swatches.
     pub palette: Palette,
     /// The palette changed and has not been written to disk yet.
@@ -136,6 +142,7 @@ impl Default for UiState {
             preset: 0,
             brush_name: String::new(),
             color: [0.1, 0.1, 0.1],
+            hsv: [0.0, 0.0, 0.1],
             palette: Palette::default(),
             palette_dirty: false,
             recent_colors: Vec::new(),
@@ -242,6 +249,14 @@ impl ReferenceImage<'_> {
     }
 }
 
+/// The whole picture in small, with the part of it the canvas area shows.
+#[derive(Debug, Clone, Copy)]
+pub struct Navigator {
+    pub texture: egui::TextureId,
+    /// Corners of the visible part, in canvas pixels, going round.
+    pub view: [[f32; 2]; 4],
+}
+
 /// State of the timelapse recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimelapseInfo {
@@ -272,6 +287,8 @@ pub struct Frame<'a> {
     pub can_paste: bool,
     /// Recently used drawings, most recent first.
     pub gallery: &'a [GalleryItem<'a>],
+    /// The picture for the navigator panel, when it is available.
+    pub navigator: Option<Navigator>,
     /// The reference image, if one is loaded.
     pub reference: Option<ReferenceImage<'a>>,
     /// `None` when timelapse recording is unavailable.
@@ -309,6 +326,9 @@ pub enum Action {
     ActualSize,
     /// Multiplies the zoom of the canvas, about the middle of its area.
     Zoom(f32),
+    /// Brings this point of the canvas, in canvas pixels, to the middle of
+    /// its area.
+    CenterView([f32; 2]),
     ResetRotation,
     AddLayer,
     /// Adds an empty folder above the active layer.
@@ -408,6 +428,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>) -> UiOutp
         return UiOutput { canvas_rect, actions };
     }
     panels::menu_bar(ui, state, frame, &mut actions);
+    panels::command_bar(ui, state, frame, &mut actions);
     panels::tool_panel(ui, state, frame, &mut actions);
     panels::layer_panel(ui, frame, &mut actions);
     panels::reference_window(ui.ctx(), state, frame, &mut actions);

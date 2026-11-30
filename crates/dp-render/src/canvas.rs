@@ -331,6 +331,12 @@ impl CanvasRenderer {
         self.presenter.draw(pass, self.compositor.result_index());
     }
 
+    /// The two textures the composite alternates between, and which of them
+    /// holds the latest one.
+    pub fn composite_views(&self) -> ([&wgpu::TextureView; 2], usize) {
+        (self.compositor.views(), self.compositor.result_index())
+    }
+
     /// Reads back part of the latest composite as opaque RGBA8.
     pub fn read_composite(&self, rect: Rect) -> Vec<u8> {
         read_rgba8(&self.device, &self.queue, self.compositor.result_texture(), rect)

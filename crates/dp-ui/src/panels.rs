@@ -3,7 +3,7 @@ use dp_core::{BlendMode, Filter, Guides, LayerProps, RulerKind, ShapeKind, Symme
 use dp_input::DeviceKind;
 use egui::{Button, Slider};
 
-use crate::{Action, Frame, Tool, UiState};
+use crate::{icons, Action, Frame, Tool, UiState};
 
 /// Widest brush offered by the size slider, in canvas pixels.
 const MAX_BRUSH_SIZE: f32 = *BrushParams::SIZE_RANGE.end();
@@ -99,13 +99,6 @@ pub(crate) fn menu_bar(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>
                 menu_item(ui, actions, "Abrir imagen de referencia…", "", Action::OpenReference);
             });
             ui.separator();
-            if ui.add_enabled(frame.can_undo, Button::new("Deshacer")).on_hover_text("Ctrl+Z").clicked() {
-                actions.push(Action::Undo);
-            }
-            if ui.add_enabled(frame.can_redo, Button::new("Rehacer")).on_hover_text("Ctrl+Y").clicked() {
-                actions.push(Action::Redo);
-            }
-            ui.separator();
             let document = frame.document;
             ui.label(format!(
                 "{}{} · {} × {} px · {:.0} % · {:.0}°",
@@ -120,6 +113,81 @@ pub(crate) fn menu_bar(ui: &mut egui::Ui, state: &mut UiState, frame: &Frame<'_>
                 ui.separator();
                 ui.spinner();
                 ui.label(task);
+            }
+        });
+    });
+}
+
+/// The row of icon buttons under the menus, for what is used all the time.
+pub(crate) fn command_bar(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    frame: &Frame<'_>,
+    actions: &mut Vec<Action>,
+) {
+    egui::Panel::top("command_bar").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let mut command = |ui: &mut egui::Ui, enabled: bool, icon: &str, hint: &str, action: Action| {
+                if icons::enabled_button(ui, enabled, icon, hint).clicked() {
+                    actions.push(action);
+                }
+            };
+            if icons::button(ui, icons::HOME, "Inicio: tus dibujos recientes").clicked() {
+                state.home_open = true;
+            }
+            if icons::button(ui, icons::NEW_FILE, "Lienzo nuevo (Ctrl+N)").clicked() {
+                state.new_canvas = Some(crate::NewCanvas::like(frame.document));
+            }
+            command(ui, true, icons::FOLDER_OPEN, "Abrir (Ctrl+O)", Action::Open);
+            command(ui, true, icons::SAVE, "Guardar (Ctrl+S)", Action::Save);
+            command(ui, true, icons::EXPORT, "Exportar imagen (Ctrl+E)", Action::Export);
+            ui.separator();
+            command(ui, frame.can_undo, icons::UNDO, "Deshacer (Ctrl+Z)", Action::Undo);
+            command(ui, frame.can_redo, icons::REDO, "Rehacer (Ctrl+Y)", Action::Redo);
+            ui.separator();
+            command(ui, true, icons::CUT, "Cortar (Ctrl+X)", Action::Cut);
+            command(ui, true, icons::COPY, "Copiar (Ctrl+C)", Action::Copy);
+            command(ui, frame.can_paste, icons::PASTE, "Pegar (Ctrl+V)", Action::Paste);
+            command(ui, true, icons::TRASH, "Borrar lo seleccionado (Supr)", Action::ClearSelected);
+            command(
+                ui,
+                !frame.transforming,
+                icons::TRANSFORM,
+                "Transformar (Ctrl+T)",
+                Action::BeginTransform,
+            );
+            ui.separator();
+            let selected = frame.document.selection().is_some();
+            command(ui, true, icons::SELECT_ALL, "Seleccionar todo (Ctrl+A)", Action::SelectAll);
+            command(ui, selected, icons::DESELECT, "Deseleccionar (Ctrl+D)", Action::Deselect);
+            command(
+                ui,
+                true,
+                icons::SELECT_INVERT,
+                "Invertir la selección (Ctrl+Mayús+I)",
+                Action::InvertSelection,
+            );
+            ui.separator();
+            command(ui, true, icons::ZOOM_OUT, "Alejar (Ctrl+−)", Action::Zoom(1.0 / 1.25));
+            command(ui, true, icons::ZOOM_IN, "Acercar (Ctrl++)", Action::Zoom(1.25));
+            command(ui, true, icons::FIT, "Ajustar a la ventana (Ctrl+0)", Action::FitView);
+            command(ui, true, "1:1", "Tamaño real (Ctrl+1)", Action::ActualSize);
+            command(ui, true, icons::STRAIGHTEN, "Enderezar la vista", Action::ResetRotation);
+            ui.separator();
+            if icons::toggle(
+                ui,
+                state.reference_open && frame.reference.is_some(),
+                icons::REFERENCE,
+                "Imagen de referencia",
+            )
+            .clicked()
+            {
+                if frame.reference.is_some() {
+                    state.reference_open = !state.reference_open;
+                } else {
+                    actions.push(Action::OpenReference);
+                }
             }
         });
     });
@@ -207,13 +275,104 @@ fn tool_name(tool: Tool) -> (&'static str, &'static str) {
     }
 }
 
+fn tool_icon(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Brush => icons::BRUSH,
+        Tool::Fill => icons::BUCKET,
+        Tool::Gradient => icons::GRADIENT,
+        Tool::Shape => icons::SHAPES,
+        Tool::SelectRect => icons::SELECT_RECT,
+        Tool::SelectLasso => icons::LASSO,
+        Tool::SelectWand => icons::WAND,
+    }
+}
+
+/// The narrow column of tool icons at the left edge.
+fn tool_strip(ui: &mut egui::Ui, state: &mut UiState) {
+    egui::Panel::left("tool_strip").resizable(false).exact_size(icons::BUTTON + 14.0).show(ui, |ui| {
+        ui.add_space(4.0);
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let erasing = state.tool == Tool::Brush && state.brush.erase;
+        for tool in Tool::ALL {
+            let (name, key) = tool_name(tool);
+            let selected = state.tool == tool && !(tool == Tool::Brush && erasing);
+            if icons::toggle(ui, selected, tool_icon(tool), &format!("{name} ({key})")).clicked() {
+                if tool == Tool::Brush && erasing {
+                    // Back from the eraser to a brush that paints.
+                    state.select_preset(0);
+                }
+                state.tool = tool;
+            }
+            if tool == Tool::Brush {
+                // The eraser is a brush, but everyone looks for it here.
+                if icons::toggle(ui, erasing, icons::ERASER, "Borrador (E)").clicked() {
+                    let eraser = state.library.presets().iter().position(|preset| preset.params.erase);
+                    if let Some(eraser) = eraser {
+                        state.select_preset(eraser);
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// The picture in small, with the part the canvas area shows outlined.
+/// Clicking or dragging on it moves the view there.
+fn navigator(ui: &mut egui::Ui, frame: &Frame<'_>, actions: &mut Vec<Action>) {
+    let Some(navigator) = frame.navigator else { return };
+    let document = frame.document;
+    let size = egui::vec2(document.width() as f32, document.height() as f32);
+    let room = egui::vec2(ui.available_width(), NAVIGATOR_HEIGHT);
+    let scale = (room.x / size.x).min(room.y / size.y);
+    let (area, response) = ui.allocate_exact_size(room, egui::Sense::click_and_drag());
+    let picture = egui::Rect::from_center_size(area.center(), size * scale);
+    let painter = ui.painter().with_clip_rect(area);
+    painter.rect_filled(area, 4.0, ui.visuals().extreme_bg_color);
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    painter.image(navigator.texture, picture, uv, egui::Color32::WHITE);
+    let corners: Vec<egui::Pos2> =
+        navigator.view.iter().map(|[x, y]| picture.min + egui::vec2(*x, *y) * scale).collect();
+    painter.add(egui::Shape::closed_line(corners.clone(), (2.5, egui::Color32::from_black_alpha(160))));
+    painter.add(egui::Shape::closed_line(corners, (1.2, egui::Color32::from_rgb(255, 90, 90))));
+    if let Some(pos) = response.interact_pointer_pos() {
+        let at = (pos - picture.min) / scale;
+        actions.push(Action::CenterView([at.x, at.y]));
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let mut command = |ui: &mut egui::Ui, icon: &str, hint: &str, action: Action| {
+            if icons::button(ui, icon, hint).clicked() {
+                actions.push(action);
+            }
+        };
+        command(ui, icons::ZOOM_OUT, "Alejar (Ctrl+−)", Action::Zoom(1.0 / 1.25));
+        command(ui, icons::ZOOM_IN, "Acercar (Ctrl++)", Action::Zoom(1.25));
+        command(ui, icons::FIT, "Ajustar a la ventana (Ctrl+0)", Action::FitView);
+        command(ui, icons::STRAIGHTEN, "Enderezar la vista", Action::ResetRotation);
+        ui.add_space(6.0);
+        ui.label(format!("{:.0} % · {:.0}°", frame.zoom * 100.0, frame.rotation_degrees));
+    });
+}
+
+/// Height of the picture in the navigator, in points.
+const NAVIGATOR_HEIGHT: f32 = 150.0;
+
 pub(crate) fn tool_panel(
     ui: &mut egui::Ui,
     state: &mut UiState,
     frame: &Frame<'_>,
     actions: &mut Vec<Action>,
 ) {
+    tool_strip(ui, state);
     egui::Panel::left("tools").resizable(false).default_size(SIDE_PANEL_WIDTH).show(ui, |ui| {
+        // The colour stays in view at the bottom, whatever the tool.
+        egui::Panel::bottom("color").resizable(false).show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.vertical_centered(|ui| crate::color::wheel(ui, state));
+            crate::color::numbers(ui, state);
+            palette(ui, state, actions);
+            ui.add_space(4.0);
+        });
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(4.0);
             if frame.transforming {
@@ -223,48 +382,28 @@ pub(crate) fn tool_panel(
                 );
                 ui.weak("Mayús al escalar: ancho y alto por separado.");
                 ui.horizontal(|ui| {
-                    if ui.button("Aplicar").on_hover_text("Intro").clicked() {
-                        actions.push(Action::ApplyTransform);
-                    }
-                    if ui.button("Cancelar").on_hover_text("Esc").clicked() {
-                        actions.push(Action::CancelTransform);
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Girar −90°").clicked() {
-                        actions.push(Action::RotateTransform(-90.0));
-                    }
-                    if ui.button("Girar +90°").clicked() {
-                        actions.push(Action::RotateTransform(90.0));
-                    }
-                    if ui.button("Voltear H").on_hover_text("Refleja de izquierda a derecha").clicked() {
-                        actions.push(Action::FlipTransform { horizontal: true });
-                    }
-                    if ui.button("Voltear V").on_hover_text("Refleja de arriba abajo").clicked() {
-                        actions.push(Action::FlipTransform { horizontal: false });
-                    }
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let mut command = |ui: &mut egui::Ui, icon: &str, hint: &str, action: Action| {
+                        if icons::button(ui, icon, hint).clicked() {
+                            actions.push(action);
+                        }
+                    };
+                    command(ui, icons::CHECK, "Aplicar (Intro)", Action::ApplyTransform);
+                    command(ui, icons::CANCEL, "Cancelar (Esc)", Action::CancelTransform);
+                    ui.separator();
+                    command(
+                        ui,
+                        icons::ROTATE_LEFT,
+                        "Girar 90° a la izquierda",
+                        Action::RotateTransform(-90.0),
+                    );
+                    command(ui, icons::ROTATE_RIGHT, "Girar 90° a la derecha", Action::RotateTransform(90.0));
+                    let flip = |horizontal| Action::FlipTransform { horizontal };
+                    command(ui, icons::FLIP_HORIZONTAL, "Voltear de izquierda a derecha", flip(true));
+                    command(ui, icons::FLIP_VERTICAL, "Voltear de arriba abajo", flip(false));
                 });
                 ui.separator();
             }
-            ui.heading("Herramienta");
-            ui.horizontal_wrapped(|ui| {
-                for tool in Tool::ALL {
-                    let (name, key) = tool_name(tool);
-                    ui.selectable_value(&mut state.tool, tool, name).on_hover_text(key);
-                }
-            });
-
-            ui.separator();
-            ui.heading("Color");
-            let [r, g, b] = state.color_bytes();
-            let mut color = egui::Color32::from_rgb(r, g, b);
-            let alpha = egui::color_picker::Alpha::Opaque;
-            if egui::color_picker::color_picker_color32(ui, &mut color, alpha) {
-                state.set_color_bytes([color.r(), color.g(), color.b()]);
-            }
-            palette(ui, state, actions);
-
-            ui.separator();
             match state.tool {
                 Tool::Brush => brush_settings(ui, state, actions),
                 Tool::Fill => {
@@ -787,39 +926,41 @@ pub(crate) fn layer_panel(ui: &mut egui::Ui, frame: &Frame<'_>, actions: &mut Ve
 
     egui::Panel::right("layers").resizable(false).default_size(SIDE_PANEL_WIDTH).show(ui, |ui| {
         ui.add_space(4.0);
-        ui.heading("Capas");
-        let mut button = |ui: &mut egui::Ui, enabled: bool, label: &str, hint: &str, action: Action| {
-            if ui.add_enabled(enabled, Button::new(label)).on_hover_text(hint).clicked() {
+        if frame.navigator.is_some() {
+            ui.strong("Navegador");
+            navigator(ui, frame, actions);
+            ui.separator();
+        }
+        ui.strong("Capas");
+        let mut button = |ui: &mut egui::Ui, enabled: bool, icon: &str, hint: &str, action: Action| {
+            if icons::enabled_button(ui, enabled, icon, hint).clicked() {
                 actions.push(action);
             }
         };
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
             let can_add = document.can_add_layer();
-            button(
-                ui,
-                can_add,
-                "Nueva",
-                "Nueva capa sobre la activa, o dentro de la carpeta activa",
-                Action::AddLayer,
-            );
-            button(ui, can_add, "Carpeta", "Nueva carpeta sobre la capa activa", Action::AddFolder);
+            let new_hint = "Nueva capa sobre la activa, o dentro de la carpeta activa";
+            button(ui, can_add, icons::LAYER_PLUS, new_hint, Action::AddLayer);
+            button(ui, can_add, icons::FOLDER_PLUS, "Nueva carpeta sobre la capa activa", Action::AddFolder);
             let duplicate = Action::DuplicateLayer(active.id);
-            button(ui, can_add && !is_folder, "Duplicar", "Copia la capa activa", duplicate);
-            let delete_hint =
-                if is_folder { "Borra la carpeta y todo su contenido" } else { "Borra la capa activa" };
-            button(ui, document.layers().len() > 1, "Borrar", delete_hint, Action::DeleteLayer(active.id));
+            button(ui, can_add && !is_folder, icons::COPY, "Duplicar la capa activa", duplicate);
             let can_merge = !is_folder && below.is_some_and(|layer| !layer.is_folder());
-            let merge_hint = "Fusiona la capa activa con la de debajo";
-            button(ui, can_merge, "Fusionar", merge_hint, Action::MergeDown(active.id));
+            let merge_hint = "Fusionar la capa activa con la de debajo";
+            button(ui, can_merge, icons::MERGE_DOWN, merge_hint, Action::MergeDown(active.id));
             let up = Action::MoveLayer { id: active.id, up: true };
-            button(ui, above.is_some(), "Subir", "Sube la capa dentro de su carpeta", up);
+            button(ui, above.is_some(), icons::ARROW_UP, "Subir la capa dentro de su carpeta", up);
             let down = Action::MoveLayer { id: active.id, up: false };
-            button(ui, below.is_some(), "Bajar", "Baja la capa dentro de su carpeta", down);
+            button(ui, below.is_some(), icons::ARROW_DOWN, "Bajar la capa dentro de su carpeta", down);
             let into = Action::MoveIntoFolder(active.id);
-            let into_hint = "Mete la capa en la carpeta que tiene justo encima";
-            button(ui, above.is_some_and(|layer| layer.is_folder()), "Meter", into_hint, into);
+            let into_hint = "Meter la capa en la carpeta que tiene justo encima";
+            button(ui, above.is_some_and(|layer| layer.is_folder()), icons::INTO_FOLDER, into_hint, into);
             let out = Action::MoveOutOfFolder(active.id);
-            button(ui, active.parent.is_some(), "Sacar", "Saca la capa de su carpeta", out);
+            button(ui, active.parent.is_some(), icons::OUT_OF_FOLDER, "Sacar la capa de su carpeta", out);
+            let delete_hint =
+                if is_folder { "Borrar la carpeta y todo su contenido" } else { "Borrar la capa activa" };
+            let delete = Action::DeleteLayer(active.id);
+            button(ui, document.layers().len() > 1, icons::TRASH, delete_hint, delete);
         });
 
         // Properties of the active layer. Each widget reports whether its
@@ -860,19 +1001,25 @@ pub(crate) fn layer_panel(ui: &mut egui::Ui, frame: &Frame<'_>, actions: &mut Ve
                 ui.horizontal(|ui| {
                     // Contents are indented under their folder.
                     ui.add_space(document.depth(layer.id) as f32 * 14.0);
-                    let mut visible = layer.props.visible;
-                    if ui.checkbox(&mut visible, "").on_hover_text("Visible").changed() {
-                        let props = LayerProps { visible, ..layer.props.clone() };
+                    let visible = layer.props.visible;
+                    let eye = if visible { icons::EYE } else { icons::EYE_OFF };
+                    let eye = egui::Button::new(egui::RichText::new(eye).size(16.0)).frame(false);
+                    if ui.add(eye).on_hover_text("Mostrar u ocultar").clicked() {
+                        let props = LayerProps { visible: !visible, ..layer.props.clone() };
                         actions.push(Action::SetLayerProps { id: layer.id, props, finished: true });
                     }
                     let marker = if layer.is_folder() {
-                        "▾ "
+                        format!("{} ", icons::FOLDER)
                     } else if layer.props.clip {
-                        "↳ "
+                        "↳ ".to_owned()
                     } else {
-                        ""
+                        String::new()
                     };
-                    let lock = if layer.props.alpha_lock && !layer.is_folder() { " (α)" } else { "" };
+                    let lock = if layer.props.alpha_lock && !layer.is_folder() {
+                        format!(" {}", icons::LOCK)
+                    } else {
+                        String::new()
+                    };
                     let label = format!("{marker}{}{lock}", layer.props.name);
                     let selected = layer.id == active.id;
                     if ui.selectable_label(selected, label).clicked() && !selected {
